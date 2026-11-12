@@ -1,5 +1,5 @@
 import React from 'react';
-import { useEffect, useState, useCallback, useMemo } from 'react';
+import { useEffect, useState, useCallback, useMemo, useRef } from 'react';
 import Header from '@/components/Header';
 import Modal from '@/components/Modal';
 import { showToast } from '@/components/Toast';
@@ -11,10 +11,11 @@ import { listPayrollEmployees } from '@/services/employeeService';
 import { listComponents } from '@/services/salaryService';
 import { listActiveAdvances } from '@/services/advanceService';
 import { fetchAllTenantAttendance, fetchTenantAttendanceInRange } from '@/services/attendanceService';
-import { fmt, monthLabel, calcSalary, calcPfEsic, calcOtPay, calcPayableOvertimeHours, getInitials, getAvatarColor, getWeeklyOffDaysInMonth, getTenantWeeklyOffDays, calcWeeklyOffSettlement, computeLateDeductionDays, isFullPaidDayStatus, HIGH_SALARY_THRESHOLD, fullName, scopedToOutlet, currentFinancialYear, isRaniwalaTenant, raniwalaPayableOtHours, isWeeklyOffDate, calcRaniwalaOtPay, todayStr, dateStr } from '@/lib/helpers';
+import { fmt, monthLabel, calcSalary, calcPfEsic, calcOtPay, calcPayableOvertimeHours, getInitials, getAvatarColor, getWeeklyOffDaysInMonth, getTenantWeeklyOffDays, calcWeeklyOffSettlement, computeLateDeductionDays, isFullPaidDayStatus, HIGH_SALARY_THRESHOLD, fullName, scopedToOutlet, currentFinancialYear, isRaniwalaTenant, isRaniwalaHrLogin, raniwalaPayableOtHours, isWeeklyOffDate, calcRaniwalaOtPay, todayStr, dateStr } from '@/lib/helpers';
 import { calendarPaidDays } from '@/lib/paidDays';
-import { calcRaniwalaPay, probationEndDate, parseBreakdown, raniwalaSplitFor, monthEndDate, raniwalaPartPay, partSlipDetails, partFromLine, RANIWALA_SPLIT_MONTHS } from '@/lib/raniwalaPayroll';
+import { calcRaniwalaPay, probationEndDate, parseBreakdown, isRaniwalaFactoryOutlet, factoryOtSeparate, raniwalaSplitFor, monthEndDate, raniwalaPartPay, partSlipDetails, partFromLine, RANIWALA_SPLIT_MONTHS } from '@/lib/raniwalaPayroll';
 import { fetchPayrollSettings } from '@/services/payrollSettingsService';
+import { fetchPayrollMonthInputs, savePayrollMonthInputs, subscribePayrollMonthInputs } from '@/services/payrollMonthInputsService';
 import RaniwalaPayrollSection from '@/components/payroll/RaniwalaPayrollSection';
 import RaniwalaPayslip from '@/components/payroll/RaniwalaPayslip';
 import RaniwalaSetupCheck, { raniwalaSetupGaps } from '@/components/payroll/RaniwalaSetupCheck';
@@ -25,7 +26,7 @@ import { fetchHolidaysInRange } from '@/services/holidayService';
 import { settleWeeklyOffForMonth, fetchMonthlySettlements } from '@/services/compOffService';
 import { fetchActiveTaxSlab, fetchDeclarationsForTenant } from '@/services/taxService';
 import { fetchPendingSalaryAdditions } from '@/services/salaryAdditionsService';
-import { withSalaries } from '@/services/employeeSalaryService';
+import { withSalariesAsOf } from '@/services/employeeSalaryService';
 import * as XLSX from 'xlsx';
 
 // HR's PF ticks for a part not yet run — a convenience kept in this browser
@@ -42,15 +43,19 @@ function savePartPf(tenantId, year, month, part, ticks) {
   try { localStorage.setItem(partPfKey(tenantId, year, month, part), JSON.stringify(ticks)); } catch { /* private window */ }
 }
 
-// HR's late deduction days typed on Run Payroll (Raniwala), kept in this
-// browser until the run is processed — the payslip stores them then.
+// Late days an older build kept in this browser (before 1 Nov 2026). They
+// were the tenant's late ladder filled in by the system, not HR's, so they
+// are only thrown away, never used (HR, 1 Nov 2026: only HR adds late days).
 const lateDaysKey = (tenantId, year, month) => `raniwala-late-days:${tenantId}:${year}-${month + 1}`;
-function loadLateDays(tenantId, year, month) {
-  try { return JSON.parse(localStorage.getItem(lateDaysKey(tenantId, year, month)) || '{}') || {}; } catch { return {}; }
+function forgetLateDays(tenantId, year, month) {
+  try { localStorage.removeItem(lateDaysKey(tenantId, year, month)); } catch { /* private window */ }
 }
-function saveLateDays(tenantId, year, month, days) {
-  try { localStorage.setItem(lateDaysKey(tenantId, year, month), JSON.stringify(days)); } catch { /* private window */ }
-}
+
+// HR's typed figures: the Save button saves them at once; left unsaved they
+// save by themselves this long after the last keystroke.
+const INPUT_SAVE_DELAY_MS = 2000;
+// 'profileId:field' for each figure typed but not saved yet.
+const unsavedKeys = (queued) => Object.entries(queued).flatMap(([id, v]) => Object.keys(v).map((f) => `${id}:${f}`));
 
 function isCompliance(emp) {
   return !!(emp.pf_enabled || emp.esic_enabled);
@@ -67,7 +72,18 @@ export default function RunPayrollPage() {
   const [advances,     setAdvances]                         = useState([]);
   const [processedCompliance,    setProcessedCompliance]    = useState(null);
   const [processedNonCompliance, setProcessedNonCompliance] = useState(null);
-  const [workDayOverrides, setWorkDayOverrides]             = useState({});
+  // Paid days: worked out from attendance (autoPaidDays), and what HR typed
+  // (hrPaidDays, saved in payroll_month_inputs). HR's figure wins.
+  const [autoPaidDays, setAutoPaidDays]                     = useState({});
+  const [hrPaidDays, setHrPaidDays]                         = useState({});
+  const workDayOverrides = useMemo(() => ({ ...autoPaidDays, ...hrPaidDays }), [autoPaidDays, hrPaidDays]);
+  // 'idle' | 'unsaved' | 'saving' | 'saved' | 'error' — HR's typed figures,
+  // and whose figures are typed but not saved yet (their rows show Save).
+  const [inputsStatus, setInputsStatus]                     = useState('idle');
+  const [unsavedIds, setUnsavedIds]                         = useState([]);
+  const pendingInputs = useRef({});
+  const pendingKey    = useRef(null);
+  const saveTimer     = useRef(null);
   // Raniwala, month still running: days counted so far per employee (see calendarPaidDays).
   const [daysSoFar, setDaysSoFar]                           = useState(null);
   // Raniwala: days actually attended, Late marks, and HR's late deduction
@@ -75,6 +91,9 @@ export default function RunPayrollPage() {
   const [presentDays, setPresentDays]                       = useState({});
   const [lateCounts, setLateCounts]                         = useState({});
   const [lateDays, setLateDays]                             = useState({});
+  // Raniwala: OT hours HR set for the month (payroll_month_inputs.ot_hours) —
+  // used instead of the hours worked out from attendance.
+  const [hrOtHours, setHrOtHours]                           = useState({});
   const [overtimeRequests, setOvertimeRequests]             = useState([]);
   const [loading,             setLoading]             = useState(true);
   const [processingComp,      setProcessingComp]      = useState(false);
@@ -113,9 +132,79 @@ export default function RunPayrollPage() {
   ), [employees, monthEndStr]);
   const nonComplianceEmps = employees.filter(e => !isCompliance(e));
 
+  // Saves HR's queued figures (paid days / late days) in one request.
+  const flushInputs = useCallback(async () => {
+    clearTimeout(saveTimer.current);
+    saveTimer.current = null;
+    const queued = pendingInputs.current;
+    const key = pendingKey.current;
+    const rows = Object.entries(queued).map(([profile_id, v]) => ({ profile_id, ...v }));
+    if (!rows.length || !key) return true;
+    pendingInputs.current = {};
+    setInputsStatus('saving');
+    const { error } = await savePayrollMonthInputs(key.tenantId, key.month, key.year, rows);
+    if (error) {
+      // Keep them queued (a newer figure typed meanwhile wins); Save retries.
+      Object.entries(queued).forEach(([id, v]) => { pendingInputs.current[id] = { ...v, ...pendingInputs.current[id] }; });
+      setUnsavedIds(unsavedKeys(pendingInputs.current));
+      setInputsStatus('error');
+      showToast('Could not save the payroll figures: ' + error.message, 'error');
+      return false;
+    }
+    const left = unsavedKeys(pendingInputs.current);
+    setUnsavedIds(left);
+    setInputsStatus(left.length ? 'unsaved' : 'saved');
+    return true;
+  }, []);
+
+  // The Save button: everything typed so far, now.
+  const saveInputsNow = async () => {
+    if (await flushInputs()) showToast('Saved', 'success');
+  };
+
+  const queueInput = useCallback((profileId, field, value) => {
+    if (isManager || !tenant) return;
+    pendingKey.current = { tenantId: tenant.id, month: payrollMonth, year: payrollYear };
+    pendingInputs.current[profileId] = { ...pendingInputs.current[profileId], [field]: value };
+    setUnsavedIds(unsavedKeys(pendingInputs.current));
+    setInputsStatus('unsaved');
+    clearTimeout(saveTimer.current);
+    saveTimer.current = setTimeout(flushInputs, INPUT_SAVE_DELAY_MS);
+  }, [isManager, tenant, payrollMonth, payrollYear, flushInputs]);
+
+  // Nothing typed is lost on leaving the page or switching the tab away —
+  // saved quietly, never the browser's "Changes you made may not be saved".
+  useEffect(() => {
+    const onHide = () => { if (document.visibilityState === 'hidden') flushInputs(); };
+    document.addEventListener('visibilitychange', onHide);
+    window.addEventListener('pagehide', flushInputs);
+    return () => {
+      document.removeEventListener('visibilitychange', onHide);
+      window.removeEventListener('pagehide', flushInputs);
+      flushInputs();
+    };
+  }, [flushInputs]);
+
+  // HR types a paid days figure (both payroll tables call this the way they
+  // call a state setter). Each changed employee is saved.
+  const setWorkDayOverrides = (update) => {
+    const next = typeof update === 'function' ? update(workDayOverrides) : update;
+    const changed = Object.keys(next).filter((id) => next[id] !== workDayOverrides[id]);
+    if (!changed.length) return;
+    setHrPaidDays((prev) => ({ ...prev, ...Object.fromEntries(changed.map((id) => [id, next[id]])) }));
+    changed.forEach((id) => queueInput(id, 'paid_days', next[id]));
+  };
+  // Back to the days worked out from attendance.
+  const resetPaidDays = (id) => {
+    setHrPaidDays((prev) => { const rest = { ...prev }; delete rest[id]; return rest; });
+    queueInput(id, 'paid_days', null);
+  };
+
   const fetchData = useCallback(async () => {
     // Raniwala's paid days need each employee's outlet (weekly off, holidays).
     if (!tenant || !outletsReady) return;
+    // Anything HR just typed is saved first, so the reload reads it back.
+    await flushInputs();
     setLoading(true);
     try {
       const none = Promise.resolve({ data: [] });
@@ -126,8 +215,8 @@ export default function RunPayrollPage() {
       const today = todayStr();
       const edgeBefore = [dateStr(new Date(payrollYear, payrollMonth, 1 - edge)), dateStr(new Date(payrollYear, payrollMonth, 0))];
       const edgeAfter = [dateStr(new Date(payrollYear, payrollMonth + 1, 1)), dateStr(new Date(payrollYear, payrollMonth + 1, edge))];
-      const [empsRes, compsRes, advsRes, payCompRes, payNonCompRes, attRes, otRes, compOffRes, settleRes, taxSlabRes, declRes, additionsRes, holidaysRes, leavesRes, leaveTypesRes, settingsRes, partRunsRes, edgeBeforeRes, edgeAfterRes, sandwichRes] = await Promise.all([
-        listPayrollEmployees(tenant.id, `${monthKey}-01`).then((res) => withSalaries(tenant, res)),
+      const [empsRes, compsRes, advsRes, payCompRes, payNonCompRes, attRes, otRes, compOffRes, settleRes, taxSlabRes, declRes, additionsRes, holidaysRes, leavesRes, leaveTypesRes, settingsRes, partRunsRes, edgeBeforeRes, edgeAfterRes, sandwichRes, inputsRes] = await Promise.all([
+        listPayrollEmployees(tenant.id, `${monthKey}-01`).then((res) => withSalariesAsOf(tenant, res, dateStr(new Date(payrollYear, payrollMonth + 1, 0)))),
         listComponents(tenant.id),
         listActiveAdvances(tenant.id),
         fetchPayroll(tenant.id, payrollMonth, payrollYear, 'Compliance'),
@@ -147,8 +236,10 @@ export default function RunPayrollPage() {
         sandwich ? fetchTenantAttendanceInRange(tenant.id, ...edgeBefore) : none,
         sandwich && edgeAfter[0] < today ? fetchTenantAttendanceInRange(tenant.id, ...edgeAfter) : none,
         sandwich ? fetchLeaveSandwichDays(tenant.id, payrollMonth, payrollYear) : none,
+        fetchPayrollMonthInputs(tenant.id, payrollMonth, payrollYear),
       ]);
-      const emps = scopedToOutlet(empsRes.data, outletProfileIds, 'id');
+      // Raniwala: the HR logins are not paid — never in the run or the sheet.
+      const emps = scopedToOutlet(empsRes.data, outletProfileIds, 'id').filter((e) => !(raniwala && isRaniwalaHrLogin(e)));
       setEmployees(emps);
       setComponents(compsRes.data);
       setAdvances(scopedToOutlet(advsRes.data, outletProfileIds));
@@ -201,15 +292,9 @@ export default function RunPayrollPage() {
         // base salary rather than zeroing it out. Leaving the override unset
         // here lets the `?? workDays` / `!== undefined ? ... : workDays`
         // fallbacks (below, and in processPayroll) apply the full month.
-        // While Raniwala's month is still running, everyone is shown as of
-        // today — no punches so far means only the paid offs so far.
-        // Raniwala still pays no day before joining (the Setup check lists them).
-        if (empAtt.length === 0 && !running && !exitInMonth) {
-          if (raniwala && emp.join_date && emp.join_date > `${monthKey}-01`) {
-            overrides[emp.id] = monthEnd.getDate() - Number(emp.join_date.slice(8, 10)) + 1;
-          }
-          return;
-        }
+        // Raniwala never: no present day in the month = no pay but approved
+        // paid leave (user, 3 Nov 2026) — calendarPaidDays below decides.
+        if (empAtt.length === 0 && !running && !exitInMonth && !raniwala) return;
         // Raniwala pays the calendar month: weekly offs, outlet holidays and
         // paid leave count, only unpaid days come off (see calendarPaidDays).
         if (raniwala) {
@@ -248,20 +333,49 @@ export default function RunPayrollPage() {
         days = Math.max(0, days - computeLateDeductionDays(lateCount, tenant));
         overrides[emp.id] = days;
       });
-      setWorkDayOverrides(overrides);
+      setAutoPaidDays(overrides);
+      if (inputsRes.error) showToast('Could not load the saved payroll figures: ' + inputsRes.error.message, 'error');
+      const saved = inputsRes.data || { paidDays: {}, lateDays: {}, otHours: {} };
+      setHrPaidDays(saved.paidDays);
       setPartDayOverrides(partOverrides);
       setDaysSoFar(running ? counted : null);
       setPresentDays(present);
       setLateCounts(lates);
-      setLateDays(raniwala && !splitParts ? loadLateDays(tenant.id, payrollYear, payrollMonth) : {});
+      // Only the late days HR typed (saved in the database) count.
+      if (raniwala) forgetLateDays(tenant.id, payrollYear, payrollMonth);
+      setLateDays(raniwala && !splitParts ? { ...saved.lateDays } : {});
+      setHrOtHours(raniwala && !splitParts ? { ...(saved.otHours || {}) } : {});
     } catch (err) {
       console.error(err);
     } finally {
       setLoading(false);
     }
-  }, [tenant, raniwala, payrollMonth, payrollYear, outletProfileIds, outlets, outletsReady]);
+  }, [tenant, raniwala, payrollMonth, payrollYear, outletProfileIds, outlets, outletsReady, flushInputs]);
 
   useEffect(() => { fetchData(); }, [fetchData]);
+
+  // Live (20261103_2): paid days / late days / OT hours HR saves elsewhere —
+  // the Low Attendance page, or Run Payroll in another tab — show here at
+  // once. A figure typed here and not saved yet is never overwritten.
+  useEffect(() => {
+    if (!tenant?.id) return undefined;
+    return subscribePayrollMonthInputs({ tenantId: tenant.id }, (row) => {
+      if (Number(row.year) !== payrollYear || Number(row.month) !== payrollMonth + 1) return;
+      const id = row.profile_id;
+      const pending = pendingInputs.current[id] || {};
+      const lay = (setter, value) => setter((prev) => {
+        const next = { ...prev };
+        if (value === null || value === undefined) delete next[id]; else next[id] = Number(value);
+        return next;
+      });
+      if (!('paid_days' in pending)) lay(setHrPaidDays, row.paid_days);
+      // Late days / OT hours are HR's only outside a two-run month (see fetchData).
+      if (raniwala && !split) {
+        if (!('late_days' in pending)) lay(setLateDays, row.late_days);
+        if (!('ot_hours' in pending)) lay(setHrOtHours, row.ot_hours);
+      }
+    });
+  }, [tenant?.id, payrollMonth, payrollYear, raniwala, split]);
 
   // A Raniwala slip shows the leave balance on the month's last day.
   useEffect(() => {
@@ -334,7 +448,8 @@ export default function RunPayrollPage() {
         const pfDefault = storedById[p.part - 1]?.[emp.id]?.pfOn ?? (settings?.pf_applicable !== false);
         const pfOn = partPf[p.part]?.[emp.id] ?? pfDefault;
         const line = raniwalaPartPay({
-          gross, monthDays: workDays, pfRule: p.pfRule, pfOn, actualGross: emp.actual_gross || 0,
+          gross, monthDays: workDays, pfRule: p.pfRule, pfOn,
+          actualGross: emp.actual_gross || 0,
           paidDays: partDayOverrides[p.part]?.[emp.id] ?? p.days,
           // OT is an hour of normal pay: the actual gross where one is set.
           otHours, otPay: calcRaniwalaOtPay(emp.actual_gross || gross, workDays, otHours),
@@ -364,17 +479,25 @@ export default function RunPayrollPage() {
       const settings = payrollSettings[emp.id] || null;
       // Opt-in per employee ("Apply overtime"), each day slabbed on its own —
       // see raniwalaPayableOtHours. On their weekly off every hour counts.
-      const otHours = emp.overtime_applicable
+      // HR's OT hours for the month, where set, replace the worked-out ones.
+      const otHours = hrOtHours[emp.id] ?? (emp.overtime_applicable
         ? (attByProfile[emp.id] || []).reduce((sum, a) => sum + raniwalaPayableOtHours(a.total_hours, isWeeklyOffDate(a.date, tenant, outletById[emp.outlet_id], emp)), 0)
-        : 0;
+        : 0);
+      const otBase = emp.actual_gross || emp.ctc || 0;
+      const otPay = calcRaniwalaOtPay(otBase, workDays, otHours);
+      // Factory (from Oct 2026): OT is on its own OT sheet, never in the
+      // monthly pay — `ot` carries it for that sheet.
+      const otOnSheet = !split && factoryOtSeparate(payrollYear, payrollMonth)
+        && isRaniwalaFactoryOutlet(outletById[emp.outlet_id]?.name);
+      const ot = otOnSheet ? { hours: otHours, pay: otPay, base: otBase } : null;
       const inputs = {
         gross: (anyRun ? runGross(emp.id) : null) ?? (emp.ctc || 0),
         paidDays: workDayOverrides[emp.id] ?? workDays,
         monthDays: workDays,
         year: payrollYear,
         month: payrollMonth,
-        otHours,
-        otPay: calcRaniwalaOtPay(emp.actual_gross || emp.ctc || 0, workDays, otHours),
+        otHours: ot ? 0 : otHours,
+        otPay: ot ? 0 : otPay,
         actualGross: emp.actual_gross || 0,
         additions: pendingAdditions.filter((a) => a.profile_id === emp.id),
         advances: advances.filter((a) => a.profile_id === emp.id),
@@ -383,9 +506,9 @@ export default function RunPayrollPage() {
       };
       // Two-run month: the final slip is the two parts added up.
       if (partLineById) inputs.parts = partLineById.map((byId) => byId[emp.id]);
-      return { emp, settings, inputs, pay: calcRaniwalaPay({ ...inputs, settings, probationEnd: probationEndDate(emp, settings) }) };
+      return { emp, settings, inputs, ot, pay: calcRaniwalaPay({ ...inputs, settings, probationEnd: probationEndDate(emp, settings) }) };
     });
-  }, [raniwala, split, partRows, employees, payrollSettings, attByProfile, workDayOverrides, workDays, payrollYear, payrollMonth, pendingAdditions, advances, tenant, outletById, lateDays, presentDays]);
+  }, [raniwala, split, partRows, employees, payrollSettings, attByProfile, workDayOverrides, workDays, payrollYear, payrollMonth, pendingAdditions, advances, tenant, outletById, lateDays, presentDays, hrOtHours]);
 
   // Raniwala: machine codes for the Setup check's "punching with no employee".
   const [esslCodes, setEsslCodes] = useState(null);
@@ -399,11 +522,8 @@ export default function RunPayrollPage() {
   }) : []), [raniwala, isManager, employees, attendanceRaw, esslCodes, payrollYear, payrollMonth, monthEndStr]);
 
   const changeLateDays = (id, days) => {
-    setLateDays((prev) => {
-      const next = { ...prev, [id]: days };
-      saveLateDays(tenant.id, payrollYear, payrollMonth, next);
-      return next;
-    });
+    setLateDays((prev) => ({ ...prev, [id]: days }));
+    queueInput(id, 'late_days', days > 0 ? days : null);
   };
 
   const togglePartPf = (part, ids, on) => {
@@ -740,6 +860,12 @@ export default function RunPayrollPage() {
               advances={advances}
               workDayOverrides={workDayOverrides}
               setWorkDayOverrides={setWorkDayOverrides}
+              autoPaidDays={autoPaidDays}
+              hrPaidDays={hrPaidDays}
+              onResetPaidDays={resetPaidDays}
+              inputsStatus={inputsStatus}
+              unsavedIds={unsavedIds}
+              onSaveInputs={saveInputsNow}
               lateDays={lateDays}
               lateCounts={lateCounts}
               onLateDaysChange={changeLateDays}

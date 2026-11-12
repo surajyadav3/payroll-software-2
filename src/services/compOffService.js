@@ -82,11 +82,33 @@ export async function hrAdjustCompOff(profileId, days, note = '') {
   return { balance: data == null ? null : Number(data), error };
 }
 
+/**
+ * Every employee's live comp off counter plus HR's comp off +/- edits dated
+ * in [from, to] (YYYY-MM-DD), for Master Report's Leave Summary. Only an HR
+ * admin can read other people's edits (RLS) — anyone else gets none back.
+ */
+export async function fetchTenantCompOffSummary(tenantId, from, to) {
+  const [balRes, adjRes] = await Promise.all([
+    supabase.from('profiles').select('id, comp_off_balance').eq('tenant_id', tenantId),
+    supabase
+      .from('comp_off_adjustments')
+      .select('profile_id, days, note, created_at')
+      .eq('tenant_id', tenantId)
+      .gte('created_at', `${from}T00:00:00+05:30`)
+      .lte('created_at', `${to}T23:59:59.999+05:30`)
+      .order('created_at')
+      .limit(5000),
+  ]);
+  const error = balRes.error || adjRes.error;
+  const balance = Object.fromEntries((balRes.data || []).map((p) => [p.id, Number(p.comp_off_balance || 0)]));
+  return { balance, adjustments: adjRes.data || [], error };
+}
+
 /** HR's comp off changes for one employee, newest first. */
 export async function fetchCompOffAdjustments(profileId) {
   const { data, error } = await supabase
     .from('comp_off_adjustments')
-    .select('id, days, balance_after, note, created_at')
+    .select('id, days, balance_after, note, created_at, effective_date')
     .eq('profile_id', profileId)
     .order('created_at', { ascending: false })
     .limit(100);

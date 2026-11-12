@@ -5,7 +5,7 @@ import StatCard from '@/components/StatCard';
 import { showToast } from '@/components/Toast';
 import { useAuth } from '@/context/AuthContext';
 import { useOutletView } from '@/context/OutletViewContext';
-import { fetchTenantLeaveBalances, listLeaveTypes, allocateLeave, recordLeaveEncashment, fetchLeaveLedgerHistory, fetchLeavesTaken } from '@/services/leaveLedgerService';
+import { fetchTenantLeaveBalances, listLeaveTypes, allocateLeave, bulkAdjustLeave, recordLeaveEncashment, fetchLeaveLedgerHistory, fetchLeavesTaken } from '@/services/leaveLedgerService';
 import { listActiveEmployees } from '@/services/employeeService';
 import { hrAdjustCompOff, fetchCompOffAdjustments, fetchCompOffEarned, fetchCompOffUsed } from '@/services/compOffService';
 import { fmt, fullName, getInitials, getAvatarColor, scopedToOutlet, isRaniwalaTenant, monthKey, monthLabel, dateStr, fmtDuration } from '@/lib/helpers';
@@ -41,7 +41,7 @@ const TAKEN_MONTHS = Array.from({ length: 12 }, (_, i) => {
 
 export default function LeaveBalancesPage() {
   const { tenant } = useAuth();
-  const { outletProfileIds } = useOutletView();
+  const { outletProfileIds, outlets } = useOutletView();
   const [balances, setBalances]   = useState([]);
   const [leaveTypes, setLeaveTypes] = useState([]);
   const [employees, setEmployees] = useState([]);
@@ -63,6 +63,18 @@ export default function LeaveBalancesPage() {
   const [takenMonth, setTakenMonth] = useState(TAKEN_MONTHS[0].key);
   const [taken, setTaken] = useState([]);
   const [takenLoading, setTakenLoading] = useState(false);
+  // Raniwala HR: the same add / deduct for many employees at once — ticked
+  // one by one or a whole outlet at a time.
+  const [bulkOpen, setBulkOpen] = useState(false);
+  const [bulkSel, setBulkSel] = useState(() => new Set());
+  const [bulkType, setBulkType] = useState('');
+  const [bulkDir, setBulkDir] = useState('add');
+  const [bulkDays, setBulkDays] = useState('');
+  const [bulkDate, setBulkDate] = useState('');
+  const [bulkReason, setBulkReason] = useState('');
+  const [bulkNote, setBulkNote] = useState('');
+  const [bulkSearch, setBulkSearch] = useState('');
+  const [bulkSaving, setBulkSaving] = useState(false);
 
   const fetchData = useCallback(async () => {
     if (!tenant) return;
@@ -184,6 +196,92 @@ export default function LeaveBalancesPage() {
     }
   };
 
+  // ── Bulk add / deduct ──────────────────────────────────────────────────
+  const bulkTypes = useMemo(() => [...activeTypes, COMP_OFF], [activeTypes]);
+  const bulkLeaveType = bulkTypes.find((lt) => lt.id === bulkType) || bulkTypes[0];
+
+  // Outlets that have employees on this page. An outlet's tick covers only the
+  // employees assigned to that outlet (staff with no outlet are not in any).
+  const bulkOutlets = useMemo(
+    () => (outlets || [])
+      .map((o) => ({ ...o, empIds: employees.filter((e) => e.outlet_id === o.id).map((e) => e.id) }))
+      .filter((o) => o.empIds.length > 0),
+    [outlets, employees]
+  );
+  const outletNameById = useMemo(() => new Map((outlets || []).map((o) => [o.id, o.name])), [outlets]);
+
+  const bulkList = useMemo(() => {
+    const q = bulkSearch.trim().toLowerCase();
+    if (!q) return employees;
+    return employees.filter((e) =>
+      fullName(e).toLowerCase().includes(q)
+      || (e.department || '').toLowerCase().includes(q)
+      || (e.employee_id || '').toLowerCase().includes(q)
+    );
+  }, [employees, bulkSearch]);
+
+  const bulkPicked = useMemo(() => employees.filter((e) => bulkSel.has(e.id)), [employees, bulkSel]);
+  const bulkDaysNum = parseFloat(bulkDays) || 0;
+  // Comp off cannot go below 0 — these employees are left as they are.
+  const bulkShort = useMemo(
+    () => (bulkLeaveType?.isCompOff && bulkDir === 'remove' && bulkDaysNum > 0
+      ? bulkPicked.filter((e) => compOffOf(e) < bulkDaysNum)
+      : []),
+    [bulkLeaveType, bulkDir, bulkDaysNum, bulkPicked]
+  );
+  const bulkCount = bulkPicked.length - bulkShort.length;
+
+  const openBulk = () => {
+    setBulkSel(new Set());
+    setBulkType(bulkTypes[0]?.id || '');
+    setBulkDir('add');
+    setBulkDays('');
+    setBulkDate(dateStr(new Date()));
+    setBulkReason(reasonsFor(bulkTypes[0] || COMP_OFF).add[0]);
+    setBulkNote('');
+    setBulkSearch('');
+    setBulkOpen(true);
+  };
+
+  const setBulkKind = (typeId, dir) => {
+    setBulkType(typeId);
+    setBulkDir(dir);
+    setBulkReason(reasonsFor(bulkTypes.find((lt) => lt.id === typeId) || COMP_OFF)[dir][0]);
+  };
+
+  const toggleBulkIds = (ids, on) => setBulkSel((prev) => {
+    const next = new Set(prev);
+    ids.forEach((id) => (on ? next.add(id) : next.delete(id)));
+    return next;
+  });
+
+  const doBulk = async () => {
+    if (!bulkDaysNum || bulkDaysNum <= 0) return showToast('Enter the number of days', 'error');
+    if (!bulkDate) return showToast('Pick the date', 'error');
+    if (bulkDate > dateStr(new Date())) return showToast('The date cannot be in the future', 'error');
+    if (bulkCount <= 0) return showToast(bulkPicked.length ? 'None of the selected employees has that much comp off' : 'Select at least one employee', 'error');
+    const shortIds = new Set(bulkShort.map((e) => e.id));
+    const ids = bulkPicked.filter((e) => !shortIds.has(e.id)).map((e) => e.id);
+    const note = [bulkReason, bulkNote.trim()].filter(Boolean).join(' — ');
+    setBulkSaving(true);
+    try {
+      const { applied, skipped, error } = await bulkAdjustLeave(
+        ids, bulkLeaveType.isCompOff ? null : bulkLeaveType.id, bulkDir === 'add' ? bulkDaysNum : -bulkDaysNum, note, bulkDate
+      );
+      if (error) return showToast('Failed: ' + error.message, 'error');
+      const left = skipped.length + bulkShort.length;
+      showToast(
+        `${bulkDir === 'add' ? 'Added' : 'Removed'} ${fmtDays(bulkDaysNum)} ${bulkLeaveType.name} day${bulkDaysNum === 1 ? '' : 's'} ${bulkDir === 'add' ? 'to' : 'from'} ${applied} employee${applied === 1 ? '' : 's'}`
+          + (left ? ` · ${left} left unchanged (not enough comp off)` : ''),
+        'success'
+      );
+      setBulkOpen(false);
+      fetchData();
+    } finally {
+      setBulkSaving(false);
+    }
+  };
+
   const doEncash = async () => {
     if (!encashDays || !encashAmount) return showToast('Enter days and amount', 'error');
     const now = new Date();
@@ -220,7 +318,8 @@ export default function LeaveBalancesPage() {
           note: `${l.start_date === l.end_date ? l.start_date : `${l.start_date} to ${l.end_date}`}${l.reason ? ` — ${l.reason}` : ''}`,
         })),
         ...adj.data.map((h) => ({
-          id: h.id, effective_date: dateStr(new Date(h.created_at)), tone: 'info', days: h.days, note: h.note,
+          // A bulk change carries the day HR picked; a single +/- the day it was made.
+          id: h.id, effective_date: h.effective_date || dateStr(new Date(h.created_at)), tone: 'info', days: h.days, note: h.note,
           entry_type: h.days > 0 ? 'Added by HR' : 'Removed by HR',
         })),
       ].sort((a, b) => b.effective_date.localeCompare(a.effective_date)));
@@ -368,6 +467,11 @@ export default function LeaveBalancesPage() {
               <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
                 Use <i className="fas fa-plus" /> to grant extra days (e.g. marriage, bereavement or comp off) and <i className="fas fa-minus" /> to correct downward.
               </span>
+              {showTaken && (
+                <button className="btn btn-primary btn-sm" style={{ marginLeft: 'auto' }} onClick={openBulk}>
+                  <i className="fas fa-users" style={{ marginRight: 6 }} />Bulk Add / Deduct
+                </button>
+              )}
             </div>
             <div className="table-wrap">
               <table>
@@ -441,6 +545,121 @@ export default function LeaveBalancesPage() {
             <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
               <i className="fas fa-mobile-screen" style={{ marginRight: 4 }} />
               The new balance shows on the employee's app straight away.
+            </div>
+          </>
+        )}
+      </Modal>
+
+      <Modal show={bulkOpen} onClose={() => !bulkSaving && setBulkOpen(false)} title="Bulk Add / Deduct Leave" width="720px"
+        footer={<>
+          <button className="btn btn-outline" onClick={() => setBulkOpen(false)} disabled={bulkSaving}>Cancel</button>
+          <button className={`btn ${bulkDir === 'remove' ? 'btn-danger' : 'btn-primary'}`} onClick={doBulk} disabled={bulkSaving || bulkCount <= 0 || bulkDaysNum <= 0}>
+            {bulkSaving ? 'Saving…'
+              : `${bulkDir === 'add' ? 'Add' : 'Deduct'} ${bulkDaysNum > 0 ? `${fmtDays(bulkDaysNum)} day${bulkDaysNum === 1 ? '' : 's'} ` : ''}${bulkDir === 'add' ? 'to' : 'from'} ${Math.max(bulkCount, 0)} employee${bulkCount === 1 ? '' : 's'}`}
+          </button>
+        </>}
+      >
+        {bulkOpen && bulkLeaveType && (
+          <>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 12 }}>
+              <div className="form-group">
+                <label className="form-label">Balance</label>
+                <select className="form-select" value={bulkLeaveType.id} onChange={(e) => setBulkKind(e.target.value, bulkDir)}>
+                  {bulkTypes.map((lt) => <option key={lt.id} value={lt.id}>{lt.name}</option>)}
+                </select>
+              </div>
+              <div className="form-group">
+                <label className="form-label">Action</label>
+                <select className="form-select" value={bulkDir} onChange={(e) => setBulkKind(bulkLeaveType.id, e.target.value)}>
+                  <option value="add">Add days</option>
+                  <option value="remove">Deduct days</option>
+                </select>
+              </div>
+              <div className="form-group">
+                <label className="form-label">Days (each employee)</label>
+                <input className="form-input" type="number" min="0.5" step="0.5" value={bulkDays} onChange={(e) => setBulkDays(e.target.value)} />
+              </div>
+              <div className="form-group">
+                <label className="form-label">Date</label>
+                <input className="form-input" type="date" max={dateStr(new Date())} value={bulkDate} onChange={(e) => setBulkDate(e.target.value)} />
+              </div>
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12 }}>
+              <div className="form-group">
+                <label className="form-label">Reason</label>
+                <select className="form-select" value={bulkReason} onChange={(e) => setBulkReason(e.target.value)}>
+                  {reasonsFor(bulkLeaveType)[bulkDir].map((r) => <option key={r} value={r}>{r}</option>)}
+                </select>
+              </div>
+              <div className="form-group">
+                <label className="form-label">Note (optional)</label>
+                <input className="form-input" value={bulkNote} onChange={(e) => setBulkNote(e.target.value)} placeholder="e.g. Diwali special leave" />
+              </div>
+            </div>
+
+            {bulkOutlets.length > 0 && (
+              <div className="form-group">
+                <label className="form-label">Outlets — tick one to select all its employees</label>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                  {bulkOutlets.map((o) => {
+                    const picked = o.empIds.filter((id) => bulkSel.has(id)).length;
+                    const all = picked === o.empIds.length;
+                    return (
+                      <label key={o.id} style={{
+                        display: 'inline-flex', alignItems: 'center', gap: 6, padding: '6px 10px', cursor: 'pointer', fontSize: 13,
+                        border: `1px solid ${picked ? 'var(--primary)' : 'var(--border)'}`, borderRadius: 8,
+                      }}>
+                        <input
+                          type="checkbox"
+                          checked={all}
+                          ref={(el) => { if (el) el.indeterminate = picked > 0 && !all; }}
+                          onChange={() => toggleBulkIds(o.empIds, !all)}
+                        />
+                        {o.name}
+                        <span style={{ color: 'var(--text-muted)', fontSize: 11 }}>{picked ? `${picked}/` : ''}{o.empIds.length}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', marginBottom: 8 }}>
+              <input className="form-input" placeholder="🔍 Search name, EMP code or department…" value={bulkSearch} onChange={(e) => setBulkSearch(e.target.value)} style={{ maxWidth: 280 }} />
+              <button className="btn btn-outline btn-sm" onClick={() => toggleBulkIds(bulkList.map((e) => e.id), true)}>Select all{bulkSearch.trim() ? ' shown' : ''}</button>
+              <button className="btn btn-outline btn-sm" onClick={() => setBulkSel(new Set())} disabled={!bulkSel.size}>Clear</button>
+              <span style={{ fontSize: 12, color: 'var(--text-muted)', marginLeft: 'auto' }}><strong>{bulkPicked.length}</strong> of {employees.length} selected</span>
+            </div>
+            <div style={{ maxHeight: 280, overflowY: 'auto', border: '1px solid var(--border)', borderRadius: 8 }}>
+              {bulkList.length === 0 ? (
+                <div style={{ padding: 16, textAlign: 'center', color: 'var(--text-muted)', fontSize: 13 }}>No employees match "{bulkSearch}"</div>
+              ) : bulkList.map((emp) => {
+                const bal = balanceFor(emp, bulkLeaveType);
+                return (
+                  <label key={emp.id} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '7px 12px', borderBottom: '1px solid var(--border)', cursor: 'pointer', fontSize: 13 }}>
+                    <input type="checkbox" checked={bulkSel.has(emp.id)} onChange={(e) => toggleBulkIds([emp.id], e.target.checked)} />
+                    <span style={{ flex: 1, minWidth: 0 }}>
+                      <span style={{ fontWeight: 600 }}>{fullName(emp)}</span>
+                      <span style={{ fontSize: 11, color: 'var(--text-muted)', marginLeft: 8 }}>
+                        {[emp.employee_id, outletNameById.get(emp.outlet_id), emp.department].filter(Boolean).join(' · ')}
+                      </span>
+                    </span>
+                    <strong style={{ color: balanceTone(bal) }}>{fmtDays(bal)}</strong>
+                  </label>
+                );
+              })}
+            </div>
+
+            {bulkShort.length > 0 && (
+              <div style={{ fontSize: 12, color: 'var(--danger)', marginTop: 10 }}>
+                <i className="fas fa-triangle-exclamation" style={{ marginRight: 4 }} />
+                {bulkShort.length} selected employee{bulkShort.length === 1 ? ' has' : 's have'} less than {fmtDays(bulkDaysNum)} comp off and will be left unchanged:{' '}
+                {bulkShort.slice(0, 8).map((e) => fullName(e)).join(', ')}{bulkShort.length > 8 ? ` and ${bulkShort.length - 8} more` : ''}
+              </div>
+            )}
+            <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 10 }}>
+              <i className="fas fa-mobile-screen" style={{ marginRight: 4 }} />
+              Each selected employee gets the same change and the new balance on their app straight away. Their notice and leave history show the date{bulkDate ? ` (${fmt.date(bulkDate)})` : ''}, the days and the reason.
             </div>
           </>
         )}

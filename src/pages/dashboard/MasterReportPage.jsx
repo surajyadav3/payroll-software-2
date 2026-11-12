@@ -5,17 +5,23 @@ import { useAuth } from '@/context/AuthContext';
 import { useOutletView } from '@/context/OutletViewContext';
 import { useFeatures } from '@/context/FeatureContext';
 import { listActiveEmployees, fetchEmployeeMasterExtras } from '@/services/employeeService';
-import { withSalaries } from '@/services/employeeSalaryService';
+import { withSalaries, fetchIncrementData } from '@/services/employeeSalaryService';
+import { buildIncrementReport, addIncrementReportSheets, INCREMENT_HISTORY_COLUMNS } from '@/lib/incrementReport';
+import { workAnniversaries } from '@/lib/salaryIncrements';
 import { fetchAllAttendanceWithPunches, fetchAttendanceRangeWithPunches } from '@/services/attendanceService';
-import { fetchAllPayslipsForReport } from '@/services/payrollService';
+import { fetchAllPayslipsForReport, fetchRetentionTaken } from '@/services/payrollService';
+import { fetchPayrollSettings } from '@/services/payrollSettingsService';
+import { retentionStatusToday, retentionLastMonth, monthsThrough, RANIWALA_RULES } from '@/lib/raniwalaPayroll';
 import { listAllLeaveRequests } from '@/services/leaveService';
-import { fetchTenantLeaveBalances } from '@/services/leaveLedgerService';
+import { fetchTenantLeaveBalances, fetchTenantLeaveLedger, listLeaveTypes } from '@/services/leaveLedgerService';
+import { fetchTenantCompOffSummary } from '@/services/compOffService';
 import { listShifts } from '@/services/tenantService';
 import { fetchTurnoverTrend } from '@/services/offboardingService';
 import { fetchHolidaysInRange } from '@/services/holidayService';
-import { fmtTime12, fmtDuration, dateStr, todayStr, fullName, isRaniwalaTenant, isHrSupport, toTitleCase, isFullPaidDayStatus, raniwalaExtraHours, raniwalaPayableOtHours, compOffShiftHours, RANIWALA_DAY_HOURS, weeklyOffLabel, comparePunches } from '@/lib/helpers';
+import { fmtTime12, fmtDuration, dateStr, todayStr, fullName, isRaniwalaTenant, isHrSupport, toTitleCase, isFullPaidDayStatus, isRaniwalaHrLogin, monthLabel, raniwalaExtraHours, raniwalaPayableOtHours, compOffShiftHours, RANIWALA_DAY_HOURS, weeklyOffLabel, comparePunches } from '@/lib/helpers';
 import { buildDayRows, buildAbsenteeGrid, isAbsenteeDay, buildRegister, dayTypeFor } from '@/lib/attendanceRegister';
 import ColumnPicker from '@/components/ColumnPicker';
+import MasterReportImport from '@/components/MasterReportImport';
 
 function getFirstIn(punches) {
   return (punches || [])
@@ -50,6 +56,8 @@ function monthsInRange(fromDate, toDate) {
 // daily download for a single Late day, so the color means the same thing
 // everywhere in the app.
 const FLAG_FILL = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFC7CE' } };
+// Retention & Probation: a row HR still has to fill.
+const ASK_FILL = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFEB9C' } };
 const FLAG_FONT = { color: { argb: 'FF9C0006' }, bold: true };
 
 // Attendance Register colours per cell code [fill, font] — Late keeps the
@@ -145,7 +153,7 @@ const REPORT_CONFIGS = [
     id: 'leave_summary',
     label: 'Leave Summary',
     icon: 'fa-umbrella-beach',
-    desc: 'Leave allocation vs. approved / pending / rejected counts for the current calendar year.',
+    desc: 'One row per employee, read live from the leave ledger when downloaded: opening balance, monthly credits, every HR + / − edit, leave taken and the Earned Leave balance today (the same number Leave Balances and the app show), then comp off (HR + / −, used, balance today), the approved / pending / rejected leave days of the year and an HR Edits column listing each edit with its date and reason. Movements are for the year picked at the top.',
     sheetName: 'Leave Summary',
     filename: 'leave_summary',
     iconBg: 'var(--warning-light)',
@@ -206,7 +214,40 @@ const REPORT_CONFIGS = [
     iconFg: 'var(--success)',
     raniwalaOnly: true,
   },
+  {
+    id: 'increment_history',
+    label: 'Increment History',
+    icon: 'fa-arrow-trend-up',
+    desc: 'Every increment till date — increment date (effective from), old → new gross and CTC, increment amount and %, how many increments the employee has had, and where and when it was entered. A second sheet lists the work anniversaries of the month picked below (employees completing another year — increment due): join date, years completed, the salary that month, last increment date and amount, months since it, and whether this month\'s increment is already entered (green) or still due (yellow). A third sheet shows each employee\'s monthly gross month by month, the month of a change coloured. Covers the outlet ticks and Division / Department filters; leavers stay in the history.',
+    sheetName: 'Increment History',
+    filename: 'increment_history',
+    iconBg: 'var(--success-light)',
+    iconFg: 'var(--success)',
+    payroll: true,
+    salaryPrivate: true,
+  },
+  {
+    id: 'retention',
+    label: 'Retention & Probation',
+    icon: 'fa-hourglass-half',
+    desc: 'Everyone on probation or with retention: join date, probation end date (6 months is mandatory; Extended when HR moved it later), the retention set now (None / 5% / 10%, or NOT FILLED — highlighted, HR still has to choose), retention a month on the current gross, the last month it is taken, the retention held back so far on processed payslips, and the status. After probation ends nothing is taken (None) unless HR extends the probation date.',
+    sheetName: 'Retention & Probation',
+    filename: 'retention_probation',
+    iconBg: 'var(--warning-light)',
+    iconFg: 'var(--warning)',
+    raniwalaOnly: true,
+    payroll: true,
+  },
 ];
+
+const RETENTION_STATUS_TEXT = {
+  'not-filled': 'NOT FILLED — choose None / 5% / 10%',
+  taken: 'Taken every month',
+  none: 'None (HR chose no retention)',
+  ended: 'Ended — probation over, nothing taken',
+  completed: 'Probation over',
+};
+const RETENTION_STATUS_ORDER = ['not-filled', 'taken', 'none', 'ended', 'completed'];
 
 // Raniwala's outlet pick: the id standing for employees with no outlet.
 const NO_OUTLET = 'none';
@@ -278,7 +319,7 @@ export default function MasterReportPage() {
   // Late Comers Report keeps its own feature-toggle key (unchanged by the
   // move from its old standalone page into this one) — everything else here
   // is already gated at the route level by "master_report".
-  const visibleConfigs = REPORT_CONFIGS.filter((c) => (!c.featureKey || isEnabled(c.featureKey)) && (!c.raniwalaOnly || raniwala) && !(c.payroll && hrSupport));
+  const visibleConfigs = REPORT_CONFIGS.filter((c) => (!c.featureKey || isEnabled(c.featureKey)) && (!c.raniwalaOnly || raniwala) && !(c.salaryPrivate && !tenant?.salary_private) && !(c.payroll && hrSupport));
   // Raniwala's employee master (name/department/division) is maintained in
   // ALL CAPS on purpose (matches their HR system) — don't title-case it away.
   const cap = (s) => (raniwala ? (s || '') : toTitleCase(s));
@@ -288,6 +329,8 @@ export default function MasterReportPage() {
   const [managerById, setManagerById] = useState({});
   const [loading,   setLoading]   = useState(true);
   const [exporting, setExporting] = useState(null); // null | 'all' | reportId
+  // Import a corrected report back (components/MasterReportImport).
+  const [showImport, setShowImport] = useState(false);
   const [allSummary, setAllSummary] = useState([]);
 
   // Raniwala: tick any mix of outlets (Factory, Office, Delhi, Gurugram,
@@ -351,6 +394,17 @@ export default function MasterReportPage() {
   const thisMonth = todayStr().slice(0, 7);
   const [joinFrom, setJoinFrom] = useState(thisMonth);
   const [joinTo, setJoinTo] = useState(thisMonth);
+  // Increment History: the month whose work anniversaries (increment due) are listed.
+  const [incMonth, setIncMonth] = useState(thisMonth);
+  // Raniwala retention: employee_payroll_settings ({ [profile_id]: row }),
+  // HR only (RLS) — not read for HR Support.
+  const [payrollSettings, setPayrollSettings] = useState({});
+  useEffect(() => {
+    if (!tenant || !raniwala || hrSupport) return undefined;
+    let live = true;
+    fetchPayrollSettings(tenant.id).then(({ data }) => { if (live) setPayrollSettings(data || {}); });
+    return () => { live = false; };
+  }, [tenant, raniwala, hrSupport]);
 
   const fetchData = useCallback(async () => {
     if (!tenant) return;
@@ -393,14 +447,16 @@ export default function MasterReportPage() {
       leaves.forEach(lr => {
         const yr = lr.start_date ? parseInt(lr.start_date.split('-')[0], 10) : 0;
         if (yr !== year) return;
-        const days   = lr.days_count || lr.days || 1;
+        // duration_days is the request's real length (0.5 for a half day).
+        const days   = lr.duration_days != null ? Number(lr.duration_days) : 1;
         const empId  = lr.profile_id;
         const status = (lr.status || '').toLowerCase();
-        if (!leaveStats[empId]) leaveStats[empId] = { approved: 0, pending: 0, rejected: 0 };
+        if (!leaveStats[empId]) leaveStats[empId] = { approved: 0, pending: 0, rejected: 0, compOffUsed: 0 };
         if (status === 'approved') {
           if (!leaveUsed[empId]) leaveUsed[empId] = 0;
           leaveUsed[empId] += days;
           leaveStats[empId].approved += days;
+          if (lr.leave_type === 'Comp Off') leaveStats[empId].compOffUsed += days;
         } else if (status === 'pending') {
           leaveStats[empId].pending += days;
         } else if (status === 'rejected') {
@@ -422,7 +478,7 @@ export default function MasterReportPage() {
         const lastPay      = sortedKeys.length ? empPayMap[sortedKeys[0]] : null;
         const usedThisYear = leaveUsed[emp.id] || 0;
         const leavesRemaining = Math.max(0, (emp.leave_allocation || 0) - usedThisYear);
-        const ls = leaveStats[emp.id] || { approved: 0, pending: 0, rejected: 0 };
+        const ls = leaveStats[emp.id] || { approved: 0, pending: 0, rejected: 0, compOffUsed: 0 };
 
         return {
           emp,
@@ -432,6 +488,7 @@ export default function MasterReportPage() {
           leaveApproved: ls.approved,
           leavePending:  ls.pending,
           leaveRejected: ls.rejected,
+          compOffUsed:   ls.compOffUsed,
           payMap: empPayMap,
         };
       });
@@ -633,6 +690,27 @@ export default function MasterReportPage() {
     };
   }, [raniwala, allEmployees, outlets, joinFrom, joinTo, matchesDeptDivision]);
 
+  // Increment History card: work anniversaries in the picked month (the
+  // salary history itself is read only when the report is downloaded).
+  const incAnniversaries = useMemo(() => (
+    workAnniversaries(filteredEmployees.filter((e) => !(raniwala && isRaniwalaHrLogin(e))), incMonth)
+  ), [filteredEmployees, raniwala, incMonth]);
+
+  // Retention & Probation: the ticked outlets' staff on probation today or
+  // with a retention rate (HR's company logins left out), HR's open
+  // questions first, then the newest joiners.
+  const retentionRows = useMemo(() => {
+    if (!raniwala || hrSupport) return [];
+    const today = todayStr();
+    return filteredEmployees
+      .filter((e) => !isRaniwalaHrLogin(e))
+      .map((emp) => ({ emp, ...retentionStatusToday({ emp, settings: payrollSettings[emp.id], today }) }))
+      .filter((r) => r.status !== 'completed')
+      .sort((a, b) => RETENTION_STATUS_ORDER.indexOf(a.status) - RETENTION_STATUS_ORDER.indexOf(b.status)
+        || String(b.emp.join_date || '').localeCompare(String(a.emp.join_date || '')));
+  }, [raniwala, hrSupport, filteredEmployees, payrollSettings]);
+  const retentionNotFilled = retentionRows.filter((r) => r.status === 'not-filled').length;
+
   const yearOptions = Array.from({ length: 5 }, (_, i) => new Date().getFullYear() - i);
 
   // Leads every sheet's rows with the employee's own code instead of a
@@ -711,6 +789,27 @@ export default function MasterReportPage() {
           { header: 'Passport No.', key: 'passport', width: 14 },
           { header: 'Earned Leave Balance', key: 'earnedLeave', width: 14 },
           { header: 'Comp Off Balance', key: 'compOffBalance', width: 13 },
+        ];
+      case 'retention':
+        return [
+          { header: 'EMP CODE', key: 'code', width: 10 },
+          { header: 'EMPLOYEE NAME', key: 'name', width: 24 },
+          { header: 'OUTLET', key: 'outlet', width: 18 },
+          { header: 'DEPARTMENT', key: 'department', width: 16 },
+          { header: 'DESIGNATION', key: 'designation', width: 18 },
+          { header: 'JOIN DATE', key: 'joinDate', width: 12 },
+          { header: 'PROBATION (MONTHS)', key: 'probationMonths', width: 12 },
+          { header: 'PROBATION ENDS', key: 'probationEnd', width: 14 },
+          { header: 'PROBATION', key: 'probation', width: 14 },
+          { header: 'MONTHLY GROSS (₹)', key: 'gross', width: 14 },
+          { header: 'RETENTION SET', key: 'rate', width: 14 },
+          { header: 'RETENTION / MONTH (₹)', key: 'perMonth', width: 14 },
+          { header: 'TAKEN TILL (LAST MONTH)', key: 'till', width: 16 },
+          { header: 'MONTHS LEFT', key: 'monthsLeft', width: 10 },
+          { header: 'HELD SO FAR (₹)', key: 'heldTotal', width: 14 },
+          { header: 'MONTHS TAKEN', key: 'heldMonths', width: 10 },
+          { header: 'LAST TAKEN', key: 'lastTaken', width: 14 },
+          { header: 'STATUS', key: 'status', width: 36 },
         ];
       case 'attendance_log':
         return raniwala
@@ -791,11 +890,21 @@ export default function MasterReportPage() {
           { header: 'Employee Name', key: 'name', width: 24 },
           { header: 'Department', key: 'department', width: 18 },
           ...(raniwala ? [{ header: 'Division', key: 'division', width: 16 }] : []),
-          { header: 'Leave Allocation', key: 'leaveAllocation', width: 17 },
-          { header: 'Approved (This Year)', key: 'approved', width: 22 },
-          { header: 'Pending', key: 'pending', width: 12 },
-          { header: 'Rejected', key: 'rejected', width: 12 },
-          { header: 'Leaves Remaining', key: 'remaining', width: 18 },
+          { header: 'Opening Balance', key: 'opening', width: 12 },
+          { header: 'Monthly Credit', key: 'credited', width: 12 },
+          { header: 'HR Added', key: 'hrAdded', width: 10 },
+          { header: 'HR Removed', key: 'hrRemoved', width: 10 },
+          { header: 'Leave Taken', key: 'taken', width: 10 },
+          { header: 'Encashed / Expired', key: 'encashed', width: 12 },
+          { header: leaveBalanceHeader(), key: 'remaining', width: 16 },
+          { header: 'Comp Off HR Added', key: 'coAdded', width: 12 },
+          { header: 'Comp Off HR Removed', key: 'coRemoved', width: 12 },
+          { header: 'Comp Off Used', key: 'coUsed', width: 10 },
+          { header: 'Comp Off Balance (Today)', key: 'coBalance', width: 14 },
+          { header: 'Approved Days', key: 'approved', width: 11 },
+          { header: 'Pending Days', key: 'pending', width: 11 },
+          { header: 'Rejected Days', key: 'rejected', width: 11 },
+          { header: 'HR Edits', key: 'hrEdits', width: 70 },
         ];
       case 'late_comers':
         return raniwala
@@ -864,6 +973,8 @@ export default function MasterReportPage() {
           { header: 'EXTRA', key: 'extra', width: 10 },
           { header: 'COMP OFF EARNED (DAYS)', key: 'credit', width: 22 },
         ];
+      case 'increment_history':
+        return INCREMENT_HISTORY_COLUMNS;
       default:
         return [];
     }
@@ -885,6 +996,50 @@ export default function MasterReportPage() {
   function addNewJoinersSheet(wb, selectedKeys, extras = {}) {
     fillEmployeeDetails(wb.addWorksheet('New Joiners - Factory'), newJoiners.factory, selectedKeys, extras, 'new_joiners');
     fillEmployeeDetails(wb.addWorksheet('New Joiners - Office'), newJoiners.office, selectedKeys, extras, 'new_joiners');
+  }
+
+  // Retention & Probation: `taken` = fetchRetentionTaken() at download time.
+  function addRetentionSheet(wb, selectedKeys, taken = {}) {
+    const ws = wb.addWorksheet('Retention & Probation');
+    ws.columns = columnsFor('retention').filter((c) => selectedKeys.has(c.key));
+    const outletById = Object.fromEntries((outlets || []).map((o) => [o.id, o.name]));
+    const now = new Date();
+    let perMonthTotal = 0;
+    let heldTotal = 0;
+    retentionRows.forEach((r) => {
+      const { emp } = r;
+      const gross = Number(emp.ctc) || 0;
+      const active = r.status === 'taken';
+      const perMonth = active ? Math.round((gross * r.percent) / 100) : 0;
+      const last = active ? retentionLastMonth(r.probationEnd) : null;
+      const held = taken[emp.id] || null;
+      perMonthTotal += perMonth;
+      heldTotal += held?.total || 0;
+      const row = ws.addRow({
+        code: empCode(emp),
+        name: cap(fullName(emp)),
+        outlet: cap(outletById[emp.outlet_id] || emp.outlet_location),
+        department: cap(emp.department),
+        designation: cap(emp.designation),
+        joinDate: emp.join_date || '',
+        probationMonths: Number(emp.probation_months) > 0 ? Number(emp.probation_months) : RANIWALA_RULES.probationMonths,
+        probationEnd: r.probationEnd || '',
+        probation: !r.onProbation ? 'Completed' : r.extended ? 'Extended' : 'On probation',
+        gross,
+        rate: r.status === 'not-filled' ? 'NOT FILLED' : r.percent ? `${r.percent}%` : 'None',
+        perMonth,
+        till: last ? monthLabel(last.month, last.year) : '',
+        monthsLeft: last ? monthsThrough(now.getFullYear(), now.getMonth(), last) : '',
+        heldTotal: held?.total || 0,
+        heldMonths: held?.months || 0,
+        lastTaken: held?.last ? monthLabel(held.last.month, held.last.year) : '',
+        status: RETENTION_STATUS_TEXT[r.status],
+      });
+      if (r.status === 'not-filled') row.eachCell((cell) => { cell.fill = ASK_FILL; });
+    });
+    applySheetChrome(ws, ws.columns.length);
+    const totalRow = ws.addRow({ name: 'TOTAL', perMonth: perMonthTotal, heldTotal });
+    totalRow.font = { bold: true };
   }
 
   function fillEmployeeDetails(ws, emps, selectedKeys, extras, reportId = 'employee_details') {
@@ -1106,23 +1261,96 @@ export default function MasterReportPage() {
     applySheetChrome(ws, ws.columns.length);
   }
 
-  function addLeaveSummarySheet(wb, selectedKeys) {
+  // The balance column is today's for this year (every ledger row, the same
+  // number Leave Balances and the app show); an earlier year shows 31 Dec.
+  const currentYear = new Date().getFullYear();
+  function leaveBalanceHeader() {
+    return year >= currentYear ? 'Leave Balance (Today)' : `Leave Balance (31 Dec ${year})`;
+  }
+
+  // Read when Leave Summary is downloaded (not on page open): the whole leave
+  // ledger, the leave types, and the comp off counters + HR's comp off edits
+  // of the year — so the sheet is live, HR's latest +/- included.
+  async function loadLeaveSummaryData() {
+    const [ledgerRes, typesRes, coRes] = await Promise.all([
+      fetchTenantLeaveLedger(tenant.id),
+      listLeaveTypes(tenant.id),
+      fetchTenantCompOffSummary(tenant.id, `${year}-01-01`, `${year}-12-31`),
+    ]);
+    if (ledgerRes.error) throw ledgerRes.error;
+    if (typesRes.error) throw typesRes.error;
+    if (coRes.error) throw coRes.error;
+    return { ledger: ledgerRes.data, leaveTypes: typesRes.data, compOff: coRes };
+  }
+
+  function addLeaveSummarySheet(wb, selectedKeys, data) {
     const ws = wb.addWorksheet('Leave Summary');
     ws.columns = columnsFor('leave_summary').filter((c) => selectedKeys.has(c.key));
-    filteredSummary.forEach(({ emp, leavesRemaining, leaveApproved, leavePending, leaveRejected }) => {
+    const { ledger = [], leaveTypes = [], compOff = { balance: {}, adjustments: [] } } = data || {};
+
+    // Earned Leave is the balance employees spend (as on Leave Balances);
+    // a tenant without one counts every balance-tracked type.
+    const tracked = leaveTypes.filter((lt) => !lt.is_unlimited);
+    const earned = tracked.filter((lt) => /earned/i.test(lt.name));
+    const typeIds = new Set((earned.length ? earned : tracked).map((lt) => lt.id));
+    const yearStart = `${year}-01-01`;
+    const yearEnd = year >= currentYear ? '9999-12-31' : `${year}-12-31`;
+    const round = (n) => Math.round(n * 100) / 100;
+    const fmtD = (n) => (n > 0 ? '+' : '−') + String(round(Math.abs(n)));
+    const fmtDate = (d) => new Date(`${d.slice(0, 10)}T00:00:00`).toLocaleDateString('en-IN', { day: '2-digit', month: 'short' });
+
+    // Per employee: opening = everything before the year + the carried-forward
+    // base + an opening balance given on joining; Allocation rows are HR's
+    // +/- edits on Leave Balances (and leave given back for a worked day).
+    const per = {};
+    const row = (id) => (per[id] ||= { opening: 0, credited: 0, hrAdded: 0, hrRemoved: 0, taken: 0, encashed: 0, coAdded: 0, coRemoved: 0, edits: [] });
+    ledger.forEach((l) => {
+      if (!typeIds.has(l.leave_type_id) || l.effective_date > yearEnd) return;
+      const r = row(l.profile_id);
+      const days = Number(l.days) || 0;
+      const opening = l.entry_type === 'Carry Forward' || (l.entry_type === 'Allocation' && /^opening balance/i.test(l.note || ''));
+      if (l.effective_date < yearStart || opening) { r.opening += days; return; }
+      if (l.entry_type === 'Accrual') r.credited += days;
+      else if (l.entry_type === 'Deduction') r.taken -= days;
+      else if (l.entry_type === 'Allocation') {
+        if (days >= 0) r.hrAdded += days; else r.hrRemoved -= days;
+        r.edits.push({ date: l.effective_date, text: `${fmtDate(l.effective_date)}: ${fmtD(days)} EL${l.note ? ` (${l.note})` : ''}` });
+      } else r.encashed -= days; // Encashment / Expiry
+    });
+    compOff.adjustments.forEach((a) => {
+      const r = row(a.profile_id);
+      const days = Number(a.days) || 0;
+      if (days >= 0) r.coAdded += days; else r.coRemoved -= days;
+      r.edits.push({ date: a.created_at, text: `${fmtDate(a.created_at)}: ${fmtD(days)} Comp Off${a.note ? ` (${a.note})` : ''}` });
+    });
+
+    filteredSummary.forEach(({ emp, leaveApproved, leavePending, leaveRejected, compOffUsed }) => {
+      const r = row(emp.id);
       ws.addRow({
         code: empCode(emp),
         name: cap(fullName(emp)),
         department: cap(emp.department),
         ...(raniwala ? { division: cap(emp.division) } : {}),
-        leaveAllocation: emp.leave_allocation || 0,
-        approved: leaveApproved,
-        pending: leavePending,
-        rejected: leaveRejected,
-        remaining: leavesRemaining,
+        opening: round(r.opening),
+        credited: round(r.credited),
+        hrAdded: round(r.hrAdded),
+        hrRemoved: round(r.hrRemoved),
+        taken: round(r.taken),
+        encashed: round(r.encashed),
+        remaining: round(r.opening + r.credited + r.hrAdded - r.hrRemoved - r.taken - r.encashed),
+        coAdded: round(r.coAdded),
+        coRemoved: round(r.coRemoved),
+        coUsed: round(compOffUsed || 0),
+        coBalance: round(compOff.balance[emp.id] ?? Number(emp.comp_off_balance || 0)),
+        approved: round(leaveApproved),
+        pending: round(leavePending),
+        rejected: round(leaveRejected),
+        hrEdits: r.edits.sort((a, b) => a.date.localeCompare(b.date)).map((e) => e.text).join('\n'),
       });
     });
     applySheetChrome(ws, ws.columns.length);
+    const editsCol = ws.columns.findIndex((c) => c.key === 'hrEdits') + 1;
+    if (editsCol) ws.getColumn(editsCol).alignment = { wrapText: true, vertical: 'top' };
   }
 
   // Late instances (status === 'Late') within the shared attFrom/attTo range —
@@ -1391,6 +1619,22 @@ export default function MasterReportPage() {
     totalRow.font = { bold: true };
   }
 
+  // Increment History: the salary history + roster (leavers too), read at
+  // download time, narrowed to the outlet ticks and Division / Department.
+  async function loadIncrementData() {
+    const { data, error } = await fetchIncrementData(tenant.id);
+    if (error) throw error;
+    return data;
+  }
+
+  function addIncrementHistorySheet(wb, selectedKeys, data) {
+    if (!data) return;
+    const people = data.people.filter((p) => inScope(p) && matchesDeptDivision(p) && !(raniwala && isRaniwalaHrLogin(p)));
+    const report = buildIncrementReport({ people, revisions: data.revisions, monthKey: incMonth });
+    const outletName = Object.fromEntries((outlets || []).map((o) => [o.id, o.name]));
+    addIncrementReportSheets(wb, report, { monthKey: incMonth, selectedKeys, outletName });
+  }
+
   const SHEET_BUILDERS = {
     employee_details: addEmployeeDetailsSheet,
     attendance_log:   addAttendanceLogSheet,
@@ -1402,9 +1646,23 @@ export default function MasterReportPage() {
     overtime:         addOvertimeSheet,
     comp_off:         addCompOffSheet,
     new_joiners:      addNewJoinersSheet,
+    increment_history: addIncrementHistorySheet,
+    retention:        addRetentionSheet,
   };
   // Builders that need fetchEmployeeMasterExtras().
   const needsExtras = (reportId) => reportId === 'employee_details' || reportId === 'new_joiners';
+  // Leave Summary reads the live leave ledger + comp off edits at download time.
+  const extrasFor = (reportId) => (
+    needsExtras(reportId) ? loadEmployeeExtras(reportId === 'new_joiners')
+      : reportId === 'leave_summary' ? loadLeaveSummaryData()
+        : reportId === 'increment_history' ? loadIncrementData()
+          : reportId === 'retention' ? loadRetentionTaken() : undefined
+  );
+  async function loadRetentionTaken() {
+    const { data, error } = await fetchRetentionTaken(tenant.id);
+    if (error) throw error;
+    return data;
+  }
 
   // Attendance Log/Register, Late Comers, Absentees, Overtime and Comp Off all read the same shared
   // attFrom/attTo range fetch instead of the `year` selector everything else uses.
@@ -1424,6 +1682,9 @@ export default function MasterReportPage() {
     if (reportId === 'overtime') return overtimeRows.length;
     if (reportId === 'comp_off') return compOffRows.length || compOffBalanceRows.length;
     if (reportId === 'new_joiners') return newJoiners.factory.length + newJoiners.office.length;
+    if (reportId === 'retention') return retentionRows.length;
+    // The history is read at download; the roster stands in so the card can download.
+    if (reportId === 'increment_history') return filteredEmployees.length;
     if (!filteredSummary.length) return 0;
     if (reportId === 'employee_details') return filteredSummary.length;
     if (reportId === 'monthly_payroll')  return filteredSummary.reduce((s, r) => s + Object.keys(r.payMap).length, 0);
@@ -1485,9 +1746,10 @@ export default function MasterReportPage() {
       const { default: ExcelJS } = await import('exceljs');
       const config = REPORT_CONFIGS.find(r => r.id === reportId);
       const wb = new ExcelJS.Workbook();
-      SHEET_BUILDERS[reportId](wb, getSelectedKeys(reportId), needsExtras(reportId) ? await loadEmployeeExtras(reportId === 'new_joiners') : undefined);
+      SHEET_BUILDERS[reportId](wb, getSelectedKeys(reportId), await extrasFor(reportId));
       const suffix = usesDateRange(reportId) ? `${attFrom}_to_${attTo}`
         : reportId === 'new_joiners' ? (joinFrom === joinTo ? joinFrom : `${joinFrom}_to_${joinTo}`)
+          : reportId === 'increment_history' ? `till_${dateStr(new Date())}_anniversary_${incMonth}`
           : dateStr(new Date());
       await downloadWorkbook(wb, `${config.filename}${filterSuffix(reportId)}_${suffix}.xlsx`);
       showToast(`${config.label} downloaded`, 'success');
@@ -1504,8 +1766,18 @@ export default function MasterReportPage() {
     try {
       const { default: ExcelJS } = await import('exceljs');
       const wb = new ExcelJS.Workbook();
-      const extras = await loadEmployeeExtras(visibleConfigs.some((c) => c.id === 'new_joiners'));
-      visibleConfigs.forEach(config => SHEET_BUILDERS[config.id](wb, getSelectedKeys(config.id), needsExtras(config.id) ? extras : undefined));
+      const [extras, leaveData, incData, retentionTaken] = await Promise.all([
+        loadEmployeeExtras(visibleConfigs.some((c) => c.id === 'new_joiners')),
+        visibleConfigs.some((c) => c.id === 'leave_summary') ? loadLeaveSummaryData() : undefined,
+        visibleConfigs.some((c) => c.id === 'increment_history') ? loadIncrementData() : undefined,
+        visibleConfigs.some((c) => c.id === 'retention') ? loadRetentionTaken() : undefined,
+      ]);
+      visibleConfigs.forEach(config => SHEET_BUILDERS[config.id](
+        wb, getSelectedKeys(config.id),
+        needsExtras(config.id) ? extras : config.id === 'leave_summary' ? leaveData
+          : config.id === 'increment_history' ? incData
+            : config.id === 'retention' ? retentionTaken : undefined,
+      ));
       await downloadWorkbook(wb, `master_report${filterSuffix()}_${dateStr(new Date())}.xlsx`);
       showToast('Master report exported successfully', 'success');
     } catch (err) {
@@ -1539,6 +1811,14 @@ export default function MasterReportPage() {
               {exporting === 'all'
                 ? <><div className="spinner" style={{ width: 14, height: 14, borderWidth: 2 }} /> Generating…</>
                 : <><i className="fas fa-file-excel" /> Export All Sheets</>}
+            </button>
+            <button
+              className="btn btn-outline"
+              onClick={() => setShowImport(true)}
+              disabled={exporting !== null || loading}
+              title="Import a corrected Master Report sheet — fills employee details, salary, retention … by EMP CODE"
+            >
+              <i className="fas fa-file-import" /> Import Sheet
             </button>
           </div>
         }
@@ -1730,6 +2010,8 @@ export default function MasterReportPage() {
                           <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
                             {attRangeLoading && isAttendance
                               ? 'Loading…'
+                              : config.id === 'increment_history'
+                                ? <>{incAnniversaries.length} work anniversar{incAnniversaries.length === 1 ? 'y' : 'ies'} in {monthLabel(Number(incMonth.slice(5, 7)) - 1, Number(incMonth.slice(0, 4)))}</>
                               : count > 0
                                 ? <>{count.toLocaleString()} row{count !== 1 ? 's' : ''}</>
                                 : <span style={{ color: 'var(--warning)' }}>No data</span>}
@@ -1765,6 +2047,13 @@ export default function MasterReportPage() {
                           />
                         </div>
                       )}
+                      {config.id === 'retention' && (
+                        <div style={{ fontSize: 12, color: retentionNotFilled ? 'var(--warning)' : 'var(--text-muted)' }}>
+                          {retentionRows.filter((r) => r.onProbation).length} on probation
+                          {' · '}{retentionRows.filter((r) => r.status === 'taken').length} with retention
+                          {retentionNotFilled ? <> · <strong>{retentionNotFilled} not filled</strong> — set in Run Payroll › Retention or the employee form</> : null}
+                        </div>
+                      )}
                       {config.id === 'new_joiners' && (
                         <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
                           <input
@@ -1788,6 +2077,20 @@ export default function MasterReportPage() {
                             disabled={busy}
                             onChange={(e) => e.target.value && setJoinTo(e.target.value)}
                             title="Joined to month"
+                          />
+                        </div>
+                      )}
+                      {config.id === 'increment_history' && (
+                        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                          <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>Anniversaries in</span>
+                          <input
+                            type="month"
+                            className="form-input"
+                            style={{ fontSize: 12, padding: '4px 6px' }}
+                            value={incMonth}
+                            disabled={busy}
+                            onChange={(e) => e.target.value && setIncMonth(e.target.value)}
+                            title="Month whose work anniversaries (increment due) are listed"
                           />
                         </div>
                       )}
@@ -1816,6 +2119,14 @@ export default function MasterReportPage() {
           </>
         )}
       </div>
+      <MasterReportImport
+        show={showImport}
+        onClose={() => setShowImport(false)}
+        tenant={tenant}
+        employees={allEmployees}
+        payroll={!hrSupport}
+        onDone={fetchData}
+      />
     </>
   );
 }

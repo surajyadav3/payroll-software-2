@@ -12,6 +12,8 @@ export const MyWorkPage = lazy(() => import('./pages/work/MyWorkPage').then((m) 
 export const ProjectPage = lazy(() => import('./pages/work/ProjectPage').then((m) => ({ default: m.ProjectPage })));
 export const ChatPage = lazy(() => import('./pages/work/ChatPage').then((m) => ({ default: m.ChatPage })));
 export const MentionsPage = lazy(() => import('./pages/work/MentionsPage').then((m) => ({ default: m.MentionsPage })));
+export const MeetingRoomPage = lazy(() => import('./pages/meetings/MeetingRoomPage').then((m) => ({ default: m.MeetingRoomPage })));
+export const MeetingPage = lazy(() => import('./pages/meetings/MeetingPage').then((m) => ({ default: m.MeetingPage })));
 export const PerformancePage = lazy(() => import('./pages/performance/PerformancePage').then((m) => ({ default: m.PerformancePage })));
 
 const loading = (

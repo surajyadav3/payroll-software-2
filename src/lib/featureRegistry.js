@@ -75,6 +75,7 @@ export const FEATURE_REGISTRY = [
   { key: 'live_tracking', name: 'Live Tracking', category: 'Premium', description: 'Real-time and historical field-employee location tracking, with standing/moving time and a route map. Opt in per employee.', sort_order: 700, is_premium: true, since: '2026-09' },
   { key: 'ai_assistant', name: 'AI Assistant', category: 'Premium', description: 'In-app AI chat assistant: answers how-to questions, finds pages, looks up your own leave, attendance, payslips and tasks, and creates tasks.', sort_order: 710, is_premium: true, since: '2026-10' },
   { key: 'ai_meetings', name: 'AI Meeting Notes', category: 'Premium', description: 'Paste or upload a meeting transcript; AI writes the summary and turns action items into assigned tasks.', sort_order: 720, is_premium: true, since: '2026-10' },
+  { key: 'meeting_room', name: 'Meeting Room', category: 'Premium', description: 'HR and managers hold online (video) or in-person meetings on fixed agenda templates; an AI note taker transcribes live and sends the notes, decisions and action items to everyone who joined.', sort_order: 730, is_premium: true, since: '2026-11' },
 ];
 
 /** Registry entry by key, for code-only metadata (e.g. `since`) the DB row doesn't carry. */

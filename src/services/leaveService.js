@@ -347,6 +347,36 @@ export async function fetchLeaveSandwichDays(tenantId, month, year) {
   return { data: data || [], error };
 }
 
+/**
+ * One employee's inputs for the sandwich rule over [fromDate, toDate]: the
+ * days either side of a month are needed to judge its first / last weekly off.
+ * Small per-employee reads, for the attendance screens (useMonthPaidDays).
+ */
+export async function fetchEmployeeSandwichInputs(tenantId, profileId, fromDate, toDate) {
+  const [att, hols, leaves, types, rows] = await Promise.all([
+    supabase.from('attendance').select('date, status, total_hours')
+      .eq('profile_id', profileId).gte('date', fromDate).lte('date', toDate),
+    supabase.from('holidays').select('date, outlet_id')
+      .eq('tenant_id', tenantId).gte('date', fromDate).lte('date', toDate),
+    // select('*'): leave_requests.unpaid_days is not on every DB yet.
+    supabase.from('leave_requests').select('*')
+      .eq('profile_id', profileId).eq('status', 'Approved')
+      .lte('start_date', toDate).gte('end_date', fromDate),
+    supabase.from('leave_types').select('name, is_paid').eq('tenant_id', tenantId),
+    supabase.from('leave_sandwich_days').select('date, paid')
+      .eq('profile_id', profileId).gte('date', fromDate).lte('date', toDate),
+  ]);
+  const error = att.error || hols.error || leaves.error || types.error || rows.error;
+  return {
+    error,
+    attendance: att.data || [],
+    holidays: hols.data || [],
+    leaves: leaves.data || [],
+    unpaidLeaveTypes: (types.data || []).filter((t) => t.is_paid === false).map((t) => t.name),
+    sandwichDays: rows.data || [],
+  };
+}
+
 /** Returns a map of profileId → approved Comp Off leave days for a given month (0-indexed). */
 export async function fetchApprovedCompOffLeavesForMonth(tenantId, month, year) {
   const m = month + 1;

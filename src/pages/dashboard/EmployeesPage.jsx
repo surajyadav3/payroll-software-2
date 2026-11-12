@@ -26,7 +26,10 @@ import { parseImportFile, runBulkImport, downloadSampleCSV, resolveLoginEmail, i
 import { startProcess as startOnboardingProcess } from '@/services/onboardingService';
 import { advanceReferralStage } from '@/services/hiringService';
 import { lookupEsslCode, refreshEsslFromMachine, splitMachineName } from '@/services/esslService';
-import { withSalaries, setEmployeeSalary } from '@/services/employeeSalaryService';
+import { withSalaries, setEmployeeSalary, fetchEmployeeSalaryRevisions } from '@/services/employeeSalaryService';
+import SalaryMonthwise, { IncrementTable } from '@/components/payroll/SalaryMonthwise';
+import { savePayrollSettings } from '@/services/payrollSettingsService';
+import { probationEndDate, fmtYmd, addMonths, retentionStatusToday, RANIWALA_RULES } from '@/lib/raniwalaPayroll';
 import { listLeaveTypes, allocateLeave } from '@/services/leaveLedgerService';
 import { listL1Assignments, setEmployeeL1 } from '@/services/l1Service';
 import SalaryHistoryModal from '@/components/payroll/SalaryHistoryModal';
@@ -747,7 +750,11 @@ const EMPTY_FORM = {
   pf_enabled: false, pf_number: '', pf_amount: '',
   esic_enabled: false, esic_number: '', esic_amount: '',
   employee_id: '', outlet_location: '', outlet_id: '', probation_months: 0, manager_id: '', hod_id: '', l1_spoc_id: '',
-  essl_employee_code: '', overtime_applicable: false, comp_off_eligible: false,
+  essl_employee_code: '', essl_mirror_code: '', overtime_applicable: false, comp_off_eligible: false,
+  // Raniwala retention (employee_payroll_settings.retention_percent): 'yes'
+  // + 5 or 10 % of gross held back during probation; 'no' = 0; '' = not
+  // filled yet (HR is asked — user, 12 Nov 2026).
+  retention_applicable: 'no', retention_percent: 5,
 };
 
 // Label an employee's role in the Reporting Manager / HOD dropdowns.
@@ -925,6 +932,9 @@ export default function EmployeesPage() {
   const [prefillReferralId, setPrefillReferralId] = useState(null); // set when opened via "Convert to Employee" from the recruitment pipeline
   const [resettingId, setResettingId] = useState(null);
   const [extraOutletIds, setExtraOutletIds] = useState([]); // multi-outlet clock-in access, existing employees only
+  // The edited employee's saved payroll settings row (retention + HR's
+  // probation date), so a save only writes retention when HR changed it.
+  const [payrollSettings, setPayrollSettings] = useState(null);
 
   // ---- punch-machine lookup (ESSL mirror) ----
   // Raniwala's EMP code IS the ESSL code, so for them the lookup falls back to
@@ -933,11 +943,21 @@ export default function EmployeesPage() {
   // Punch-machine data is HR-only (RLS + essl-code-lookup enforce it too);
   // managers using this page never get the lookup.
   const isHr = profile?.role === 'admin' || profile?.role === 'superadmin';
+  // Retention lives in employee_payroll_settings, which RLS lets only the
+  // tenant's HR (role admin, not HR Support) read and write.
+  const canSetRetention = isRaniwala && profile?.role === 'admin' && !hrSupport;
   const [esslLookup, setEsslLookup] = useState(null);
   const lookupCode = useDebounce(
-    isHr ? String(form.essl_employee_code || (isRaniwala ? form.employee_id : '') || '').trim().toUpperCase() : '',
+    isHr && !String(form.essl_mirror_code || '').trim()
+      ? String(form.essl_employee_code || (isRaniwala ? form.employee_id : '') || '').trim().toUpperCase()
+      : '',
     400,
   );
+  // "Copy attendance from ESSL code": this account's attendance is a full copy
+  // of the employee who holds that ESSL code - past days on save, and every
+  // change after that (profiles.essl_mirror_code, 20261023_3/_4). HR only.
+  const mirrorCode = useDebounce(isHr ? String(form.essl_mirror_code || '').trim().toUpperCase() : '', 400);
+  const [mirrorOwner, setMirrorOwner] = useState(null); // { code, owner } | { code, notFound } | { code, self }
 
   // ---- transfer ----
   const [transferEmp,   setTransferEmp]   = useState(null);
@@ -1008,7 +1028,13 @@ export default function EmployeesPage() {
     setEditEmp(emp);
     setPrefillReferralId(prefill?.referral_id || null);
     // A new employee starts in the outlet being viewed; their code follows it.
-    const newForm = { ...EMPTY_FORM, outlet_id: outletId || '' };
+    // Raniwala: probation is mandatory, 6 months at least, and HR must say
+    // whether retention applies (no default answer).
+    const newForm = {
+      ...EMPTY_FORM, outlet_id: outletId || '',
+      ...(isRaniwala ? { probation_months: RANIWALA_RULES.probationMonths } : {}),
+      ...(canSetRetention ? { retention_applicable: '' } : {}),
+    };
     setForm(prefill && !emp ? { ...newForm, ...prefill } : emp ? {
       first_name: emp.first_name || '',
       middle_name: emp.middle_name || '',
@@ -1049,11 +1075,31 @@ export default function EmployeesPage() {
       hod_id: emp.hod_id || '',
       l1_spoc_id: emp.l1_spoc_id || '',
       essl_employee_code: emp.essl_employee_code || '',
+      essl_mirror_code: emp.essl_mirror_code || '',
       overtime_applicable: !!emp.overtime_applicable,
       comp_off_eligible: !!emp.comp_off_eligible,
+      retention_applicable: 'no', retention_percent: 5, // loaded below
     } : newForm);
     setExtraOutletIds([]);
     if (emp) listProfileOutletAccess(emp.id).then(({ data }) => setExtraOutletIds(data || []));
+    setPayrollSettings(null);
+    if (emp && canSetRetention) {
+      supabase.from('employee_payroll_settings')
+        .select('retention_percent, retention_set_at, probation_end_date')
+        .eq('profile_id', emp.id).maybeSingle()
+        .then(({ data }) => {
+          const settings = data || { retention_percent: 0, retention_set_at: null, probation_end_date: null };
+          const pct = Number(settings.retention_percent) || 0;
+          // On probation and never decided: the field starts empty so HR is asked.
+          const st = retentionStatusToday({ emp, settings, today: todayStr() });
+          setPayrollSettings(settings);
+          setForm((f) => ({
+            ...f,
+            retention_applicable: pct > 0 ? 'yes' : st.status === 'not-filled' ? '' : 'no',
+            retention_percent: pct > 0 ? pct : 5,
+          }));
+        });
+    }
     setShowModal(true);
   };
 
@@ -1146,6 +1192,22 @@ export default function EmployeesPage() {
     return () => { cancelled = true; };
   }, [showModal, tenant, lookupCode, esslCheckNonce]);
   useEffect(() => { setEsslCheckNonce(0); }, [lookupCode]);
+  // Who the copy code belongs to, shown under the field.
+  useEffect(() => {
+    if (!showModal || !tenant || !mirrorCode) { setMirrorOwner(null); return; }
+    let cancelled = false;
+    supabase.from('profiles')
+      .select('id, first_name, middle_name, last_name, employee_id')
+      .eq('tenant_id', tenant.id).eq('essl_employee_code', mirrorCode).limit(1)
+      .then(({ data }) => {
+        if (cancelled) return;
+        const owner = data?.[0];
+        setMirrorOwner(!owner ? { code: mirrorCode, notFound: true }
+          : owner.id === editEmp?.id ? { code: mirrorCode, self: true }
+          : { code: mirrorCode, owner });
+      });
+    return () => { cancelled = true; };
+  }, [showModal, tenant, mirrorCode, editEmp?.id]);
 
   const saveEmployee = async () => {
     if (!form.first_name || !form.last_name) return showToast('First and last name required', 'error');
@@ -1164,7 +1226,14 @@ export default function EmployeesPage() {
     // EMP code is the ESSL code that brings their machine punches in.
     if (!editEmp && isRaniwala && form.role !== 'admin') {
       if (!form.outlet_id) return showToast('Select the outlet — weekly off, holidays and shift times come from it', 'error');
-      if (!(form.employee_id || '').trim()) return showToast('Employee ID is mandatory — it is also their ESSL machine code', 'error');
+    }
+    const esslMirrorCode = isHr ? (form.essl_mirror_code || '').trim().toUpperCase() : '';
+    if (esslMirrorCode) {
+      const { data: owners, error: ownerErr } = await supabase.from('profiles')
+        .select('id').eq('tenant_id', tenant.id).eq('essl_employee_code', esslMirrorCode).limit(1);
+      if (ownerErr) return showToast('Could not check the copy code: ' + ownerErr.message, 'error');
+      if (!owners?.length) return showToast(`No employee has ESSL code ${esslMirrorCode} — check the copy code`, 'error');
+      if (editEmp && owners[0].id === editEmp.id) return showToast('An employee cannot copy their own ESSL code', 'error');
     }
     if (salaryPrivate && !(parseFloat(form.salary_ctc) > 0) && (!editEmp || Number(editEmp.salary_ctc) > 0)) {
       return showToast('Monthly CTC is required — enter it as well as the gross', 'error');
@@ -1173,6 +1242,21 @@ export default function EmployeesPage() {
         && !(parseFloat(form.actual_gross) > 0 && parseFloat(form.actual_gross) < parseFloat(form.ctc))) {
       return showToast('Actual gross must be below the monthly gross (leave it empty if they are paid the full gross)', 'error');
     }
+    // Raniwala: probation is mandatory, at least 6 months (user, 12 Nov
+    // 2026). A new employee needs it; an edit only checks a changed value
+    // (older rows with 0 already count as the standard 6 months).
+    const probationMonths = parseInt(form.probation_months, 10) || 0;
+    const probationChanged = !editEmp || probationMonths !== (Number(editEmp.probation_months) || 0);
+    if (isRaniwala && probationChanged && probationMonths < RANIWALA_RULES.probationMonths) {
+      return showToast(`Probation is mandatory — at least ${RANIWALA_RULES.probationMonths} months (more to extend it)`, 'error');
+    }
+    // HR must answer Retention Applicable for a new employee and for anyone
+    // still on probation whose retention was never filled.
+    if (canSetRetention && form.retention_applicable === '' && (!editEmp || payrollSettings)) {
+      return showToast('Retention Applicable is not filled — choose Yes (5% / 10%) or No', 'error');
+    }
+    const retentionPercent = canSetRetention && form.retention_applicable === 'yes'
+      ? (Number(form.retention_percent) === 10 ? 10 : 5) : 0;
     const openingEarnedLeave = parseFloat(form.opening_earned_leave) || 0;
     if (!editEmp && isRaniwala && (openingEarnedLeave < 0 || openingEarnedLeave > 60 || (openingEarnedLeave * 2) % 1 !== 0)) {
       return showToast('Earned Leave on joining must be 0 to 60 days, in steps of 0.5', 'error');
@@ -1217,10 +1301,14 @@ export default function EmployeesPage() {
       probation_months: parseInt(form.probation_months, 10) || 0,
       manager_id: form.manager_id || null,
       hod_id: form.hod_id || null,
-      essl_employee_code: (form.essl_employee_code || '').trim() || null,
+      // A copy account takes its days from the owner, never from a code of its own.
+      essl_employee_code: esslMirrorCode ? null : ((form.essl_employee_code || '').trim() || null),
       overtime_applicable: !!form.overtime_applicable,
       comp_off_eligible: !!form.comp_off_eligible,
     };
+    // Kept off profileData (the create-employee-user edge function doesn't
+    // write it); the DB lets only HR change it (profiles_essl_mirror_guard).
+    const mirrorPatch = isHr ? { essl_mirror_code: esslMirrorCode || null } : {};
     // Raniwala L1 SPOC — kept off profileData, which also goes to the
     // create-employee-user edge function; set by the profile update instead.
     const l1SpocId = form.l1_spoc_id || null;
@@ -1238,6 +1326,26 @@ export default function EmployeesPage() {
         source: isNew ? 'new employee' : 'employee form',
       });
       if (salErr) showToast('Employee saved, but the salary did not save: ' + salErr.message, 'warning');
+    };
+    // Raniwala retention -> employee_payroll_settings (what Run Payroll reads).
+    // A new employee's answer is always saved (No too, so it counts as
+    // decided); an edit writes when HR changed it or answered it for the first
+    // time, and never before the saved value has loaded (the form's 'No' would
+    // otherwise wipe it). Changing the probation months of an employee whose
+    // probation date was set in Run Payroll moves that date too — that is how
+    // HR extends probation (and retention) from this form.
+    const saveRetention = async (profileId, isNew) => {
+      if (!canSetRetention || !profileId) return;
+      const patch = {};
+      if (isNew || (payrollSettings && (
+        (Number(payrollSettings.retention_percent) || 0) !== retentionPercent || !payrollSettings.retention_set_at
+      ))) patch.retention_percent = retentionPercent;
+      if (!isNew && payrollSettings?.probation_end_date && probationChanged && form.join_date && probationMonths > 0) {
+        patch.probation_end_date = addMonths(form.join_date, probationMonths);
+      }
+      if (!Object.keys(patch).length) return;
+      const { error: retErr } = await savePayrollSettings(tenant.id, profileId, patch);
+      if (retErr) showToast('Employee saved, but retention / probation date did not save — set it in Run Payroll: ' + retErr.message, 'warning');
     };
 
     setSaving(true);
@@ -1272,11 +1380,12 @@ export default function EmployeesPage() {
         }
 
         const { email: _skipEmail, phone: _skipPhone, ...restProfileData } = profileData;
-        const { error } = await updateEmployee(editEmp.id, isRaniwala ? { ...restProfileData, l1_spoc_id: l1SpocId } : restProfileData);
+        const { error } = await updateEmployee(editEmp.id, isRaniwala ? { ...restProfileData, ...mirrorPatch, l1_spoc_id: l1SpocId } : { ...restProfileData, ...mirrorPatch });
         if (error) throw new Error('Update failed: ' + error.message);
         const { error: accessErr } = await setProfileOutletAccess(tenant.id, editEmp.id, extraOutletIds);
         if (accessErr) throw new Error('Employee saved, but clock-in outlet access failed: ' + accessErr.message);
         await saveSalary(editEmp.id, false);
+        await saveRetention(editEmp.id, false);
         showToast('Employee updated', 'success');
         setShowModal(false);
 
@@ -1317,9 +1426,13 @@ export default function EmployeesPage() {
             hod_id: profileData.hod_id,
             ...(isRaniwala && l1SpocId ? { l1_spoc_id: l1SpocId } : {}),
             ...(newOutlet ? { outlet_id: newOutlet.id } : {}),
+            // Copy account: drop the ESSL code the DB may have filled from the
+            // EMP code on insert; the copy then brings in the owner's days.
+            ...(esslMirrorCode ? { essl_mirror_code: esslMirrorCode, essl_employee_code: null } : {}),
           });
           if (extraErr) showToast('Employee created, but date of birth / division / reporting manager / HOD / L1 / overtime / comp off / probation settings failed to save: ' + extraErr.message, 'warning');
           await saveSalary(userId, true);
+          await saveRetention(userId, true);
           // Raniwala: HR gives the opening Earned Leave; the 1.5 a month starts
           // on the 1st of next month (20261028_2).
           if (isRaniwala && openingEarnedLeave > 0) {
@@ -1660,6 +1773,14 @@ export default function EmployeesPage() {
                                 ESSL: {e.essl_employee_code}
                               </code>
                             )}
+                            {e.essl_mirror_code && (
+                              <code
+                                title="Attendance is copied from the employee with this ESSL code"
+                                style={{ fontSize: 10, color: 'var(--text-muted)', background: 'var(--bg)', border: '1px dashed var(--border)', padding: '0 5px', borderRadius: 3, marginTop: 2, marginLeft: 4, display: 'inline-block' }}
+                              >
+                                Copies: {e.essl_mirror_code}
+                              </code>
+                            )}
                             {e.outlet_location && (
                               <div style={{ fontSize: 10, color: 'var(--text-muted)', marginTop: 1 }}>{e.outlet_location}</div>
                             )}
@@ -1779,7 +1900,7 @@ export default function EmployeesPage() {
         <div style={{ maxHeight: '70vh', overflowY: 'auto', paddingRight: 8 }}>
           <div className="form-row">
             <div className="form-group">
-              <label className="form-label">Employee ID{isRaniwala && !editEmp ? ' *' : ''}</label>
+              <label className="form-label">Employee ID</label>
               <input
                 className="form-input"
                 value={form.employee_id}
@@ -1918,11 +2039,18 @@ export default function EmployeesPage() {
           <div className="form-row">
             <div className="form-group">
               <label className="form-label">ESSL / Biometric Employee Code</label>
-              <input className="form-input" value={form.essl_employee_code} onChange={(e) => setForm({ ...form, essl_employee_code: e.target.value.toUpperCase() })} placeholder="Employee ID as set on the punch machine" style={{ fontFamily: 'monospace', fontWeight: 700 }} />
+              <input
+                className="form-input"
+                value={form.essl_mirror_code ? '' : form.essl_employee_code}
+                disabled={!!form.essl_mirror_code}
+                onChange={(e) => setForm({ ...form, essl_employee_code: e.target.value.toUpperCase() })}
+                placeholder={form.essl_mirror_code ? 'Not used - attendance is copied' : 'Optional - ID as set on the punch machine'}
+                style={{ fontFamily: 'monospace', fontWeight: 700 }}
+              />
               <div className="form-hint">
                 {isRaniwala
-                  ? 'Same as the EMP code. On save, every punch the machine has for this code is added to attendance straight away.'
-                  : 'Links this employee to their punch-machine ID so attendance from the ESSL device syncs automatically.'}
+                  ? 'Optional. Usually the same as the EMP code. On save, every punch the machine has for this code is added to attendance straight away.'
+                  : 'Optional. Links this employee to their punch-machine ID so attendance from the ESSL device syncs automatically.'}
               </div>
               <EsslLookupCard
                 lookup={esslLookup}
@@ -1934,6 +2062,29 @@ export default function EmployeesPage() {
                 showFillName={!editEmp && !form.first_name}
               />
             </div>
+            {isHr && (
+              <div className="form-group">
+                <label className="form-label">Copy Attendance From (ESSL Code)</label>
+                <input
+                  className="form-input"
+                  value={form.essl_mirror_code}
+                  onChange={(e) => setForm({ ...form, essl_mirror_code: e.target.value.toUpperCase().trim() })}
+                  placeholder="e.g. 94"
+                  style={{ fontFamily: 'monospace', fontWeight: 700 }}
+                />
+                <div className="form-hint">
+                  {!mirrorCode
+                    ? "Optional. Fill in another employee's ESSL code and this employee gets a copy of all their attendance - past days on save, and every new day from then on."
+                    : mirrorOwner?.code !== mirrorCode
+                      ? 'Checking…'
+                      : mirrorOwner.notFound
+                        ? <span style={{ color: 'var(--danger)' }}>No employee has ESSL code {mirrorCode}.</span>
+                        : mirrorOwner.self
+                          ? <span style={{ color: 'var(--danger)' }}>That is this employee's own code.</span>
+                          : <span style={{ color: 'var(--success)' }}>Copies attendance of {fullName(mirrorOwner.owner)}{mirrorOwner.owner.employee_id ? ` (EMP ${mirrorOwner.owner.employee_id})` : ''} - past days on save, and every new day.</span>}
+                </div>
+              </div>
+            )}
           </div>
           <div className="form-group">
             <label className="form-label">Bank Account Number</label>
@@ -2072,10 +2223,17 @@ export default function EmployeesPage() {
           </div>
           <div className="form-row">
             <div className="form-group">
-              <label className="form-label">Probation Period (months)</label>
-              <input className="form-input" type="number" min="0" max="24" value={form.probation_months}
+              <label className="form-label">Probation Period (months){isRaniwala ? ' *' : ''}</label>
+              <input className="form-input" type="number" min={isRaniwala ? RANIWALA_RULES.probationMonths : 0} max="24" value={form.probation_months}
                 onChange={(e) => setForm({ ...form, probation_months: e.target.value })} />
-              <div className="form-hint">Set 0 if no probation. Employee earns 1 leave per full-attendance month during probation.</div>
+              <div className="form-hint">
+                {isRaniwala
+                  ? (() => {
+                    const end = probationEndDate({ join_date: form.join_date, probation_months: parseInt(form.probation_months, 10) || 0 }, payrollSettings);
+                    return `Mandatory, at least ${RANIWALA_RULES.probationMonths} months${end ? ` — ends ${fmtYmd(end)}` : ''}. Retention stops by itself when it ends; raise the months to extend it.`;
+                  })()
+                  : 'Set 0 if no probation. Employee earns 1 leave per full-attendance month during probation.'}
+              </div>
             </div>
             <div className="form-group">
               <label className="form-label">Overtime</label>
@@ -2091,6 +2249,52 @@ export default function EmployeesPage() {
               </div>
             </div>
           </div>
+          {canSetRetention && (() => {
+            const on = form.retention_applicable === 'yes';
+            const unanswered = form.retention_applicable === '';
+            const pct = Number(form.retention_percent) === 10 ? 10 : 5;
+            const gross = parseFloat(form.ctc) || 0;
+            const probEnd = probationEndDate({ join_date: form.join_date, probation_months: parseInt(form.probation_months, 10) || 0 }, payrollSettings);
+            return (
+              <div className="form-row">
+                <div className="form-group">
+                  <label className="form-label">Retention Applicable *</label>
+                  <select className="form-select" value={form.retention_applicable}
+                    style={unanswered ? { borderColor: 'var(--warning)' } : undefined}
+                    onChange={(e) => setForm({ ...form, retention_applicable: e.target.value })}>
+                    {unanswered && <option value="">Select — not filled yet</option>}
+                    <option value="no">No</option>
+                    <option value="yes">Yes</option>
+                  </select>
+                  <div className="form-hint" style={unanswered ? { color: 'var(--warning)' } : undefined}>
+                    {unanswered
+                      ? 'Not filled — choose Yes or No before saving.'
+                      : 'A share of the gross held back each month during probation. Also changeable later in Run Payroll.'}
+                  </div>
+                </div>
+                <div className="form-group">
+                  <label className="form-label">Retention Percentage{on ? ' *' : ''}</label>
+                  <select className="form-select" value={on ? pct : 0} disabled={!on}
+                    onChange={(e) => setForm({ ...form, retention_percent: Number(e.target.value) })}>
+                    {!on && <option value={0}>None</option>}
+                    <option value={5}>5% of gross</option>
+                    <option value={10}>10% of gross</option>
+                  </select>
+                  <div className="form-hint" style={on && !probEnd ? { color: 'var(--warning)' } : undefined}>
+                    {unanswered
+                      ? ''
+                      : !on
+                      ? 'None — nothing is held back.'
+                      : !probEnd
+                        ? 'Set the Probation Period (months) — retention is taken only during probation.'
+                        : probEnd <= todayStr()
+                          ? `Probation ended on ${fmtYmd(probEnd)} — nothing is held back now (None) unless probation is extended.`
+                          : `${gross > 0 ? `₹${Math.round((gross * pct) / 100).toLocaleString('en-IN')} a month (${pct}% of ₹${gross.toLocaleString('en-IN')}), ` : `${pct}% of gross a month, `}held back till probation ends on ${fmtYmd(probEnd)}, then None automatically.`}
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
           {tenant?.auto_comp_off_on_weekly_off_worked && (
             <div className="form-row">
               <div className="form-group">
@@ -2347,9 +2551,14 @@ function PromotionModal({ show, onClose, employee, tenantId, currentUserId, sala
   });
   // Current pay, refreshed after a save (the `employee` row is the list's copy).
   const [current, setCurrent] = useState({ gross: 0, ctc: 0 });
+  // Salary-private: the salary changes behind the month-by-month table.
+  const [revisions, setRevisions] = useState([]);
+  const loadRevisions = (id) => fetchEmployeeSalaryRevisions(id).then(({ data }) => setRevisions(data || []));
 
   useEffect(() => {
     if (!show || !employee) return;
+    setRevisions([]);
+    if (salaryPrivate) loadRevisions(employee.id);
     const gross = Number(employee.ctc) || 0;
     setCurrent(salaryPrivate
       ? { gross, ctc: Number(employee.salary_ctc) || 0 }
@@ -2367,6 +2576,15 @@ function PromotionModal({ show, onClose, employee, tenantId, currentUserId, sala
   // from the gross.
   const nextGross = formGross || current.gross;
   const nextCtc   = formCtc || current.ctc;
+  // Salary-private (20261112_2): a salary change effective in a later month
+  // than the current one (India time) waits for that month; the employee's
+  // current gross / CTC, and this month's payroll, stay as they are.
+  const thisMonth = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' }).slice(0, 7);
+  const laterMonth = salaryPrivate && !!form.effectiveDate && form.effectiveDate.slice(0, 7) > thisMonth;
+  const waits = laterMonth && (formGross > 0 || formCtc > 0);
+  const effectiveMonthLabel = form.effectiveDate
+    ? new Date(form.effectiveDate + 'T00:00:00').toLocaleDateString('en-IN', { month: 'long', year: 'numeric' })
+    : '';
 
   const handleSave = async () => {
     if (!form.effectiveDate) return showToast('Effective date is required', 'error');
@@ -2391,14 +2609,18 @@ function PromotionModal({ show, onClose, employee, tenantId, currentUserId, sala
         salaryPrivate,
       });
       if (error) throw error;
-      showToast('Promotion recorded and profile updated', 'success');
-      if (salaryPrivate ? salaryChanged : formCtc > 0) {
+      showToast(waits
+        ? `Increment recorded. The new salary applies from ${effectiveMonthLabel}; this month stays on the current salary.`
+        : 'Promotion recorded and profile updated', 'success');
+      // Saved for a later month: the current salary stays until then.
+      if (waits) { /* current pay unchanged */ } else if (salaryPrivate ? salaryChanged : formCtc > 0) {
         setCurrent(salaryPrivate ? { gross: nextGross, ctc: nextCtc } : { gross: 0, ctc: formCtc });
       }
       setShowForm(false);
       setForm({ effectiveDate: '', newDesignation: '', newGross: '', newCtc: '', notes: '' });
       const { data } = await listEmployeePromotions(employee.id);
       setHistory(data || []);
+      if (salaryPrivate) loadRevisions(employee.id);
       onSaved();
     } catch (err) {
       showToast('Error: ' + err.message, 'error');
@@ -2408,7 +2630,7 @@ function PromotionModal({ show, onClose, employee, tenantId, currentUserId, sala
   };
 
   return (
-    <Modal show={show} onClose={onClose} title={`Promotions — ${fullName(employee)}`} width="580px"
+    <Modal show={show} onClose={onClose} title={`Promotions — ${fullName(employee)}`} width={salaryPrivate ? '780px' : '580px'}
       footer={
         showForm
           ? <>
@@ -2432,6 +2654,11 @@ function PromotionModal({ show, onClose, employee, tenantId, currentUserId, sala
               <label className="form-label">Effective Date *</label>
               <input type="date" className="form-input" value={form.effectiveDate}
                 onChange={e => setForm({ ...form, effectiveDate: e.target.value })} />
+              {laterMonth && (
+                <div className="form-hint">
+                  The new gross and CTC apply from {effectiveMonthLabel} payroll. Until then the current salary stays.
+                </div>
+              )}
             </div>
             <div className="form-group">
               <label className="form-label">New Designation</label>
@@ -2482,14 +2709,30 @@ function PromotionModal({ show, onClose, employee, tenantId, currentUserId, sala
           <div style={{ display: 'flex', gap: 24, flexWrap: 'wrap', padding: '10px 14px', marginBottom: 12, border: '1px solid var(--border)', borderRadius: 8, fontSize: 13 }}>
             <div><span style={{ color: 'var(--text-muted)' }}>Current Monthly Gross</span><br /><strong style={{ fontSize: 15 }}>{inr(current.gross)}</strong></div>
             <div><span style={{ color: 'var(--text-muted)' }}>Current Monthly CTC</span><br /><strong style={{ fontSize: 15 }}>{inr(current.ctc)}</strong></div>
+            {employee?.join_date && (
+              <div>
+                <span style={{ color: 'var(--text-muted)' }}>Joined · work anniversary</span><br />
+                <strong style={{ fontSize: 15 }}>
+                  {new Date(employee.join_date.slice(0, 10) + 'T00:00:00').toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })}
+                </strong>
+                <span style={{ color: 'var(--text-muted)' }}> · every {new Date(employee.join_date.slice(0, 10) + 'T00:00:00').toLocaleDateString('en-IN', { day: 'numeric', month: 'long' })}</span>
+              </div>
+            )}
           </div>
         )}
-        {history.length === 0 ? (
+        {salaryPrivate && (
+          <>
+            <div style={{ fontWeight: 700, fontSize: 13, margin: '4px 0 8px' }}>Increment history — date and amount</div>
+            <IncrementTable revisions={revisions} />
+            {history.length > 0 && <div style={{ fontWeight: 700, fontSize: 13, margin: '18px 0 8px' }}>Promotions recorded</div>}
+          </>
+        )}
+        {history.length === 0 ? (salaryPrivate ? null : (
         <div style={{ textAlign: 'center', color: 'var(--text-muted)', padding: 32 }}>
           <i className="fas fa-level-up-alt" style={{ fontSize: 28, marginBottom: 8, display: 'block' }} />
           No promotion history yet. Click "New Promotion / Increment" to record one.
         </div>
-      ) : (
+      )) : (
         <div style={{ maxHeight: '55vh', overflowY: 'auto' }}>
           {history.map((p, i) => (
             <div key={p.id} style={{
@@ -2535,6 +2778,12 @@ function PromotionModal({ show, onClose, employee, tenantId, currentUserId, sala
             </div>
           ))}
         </div>
+        )}
+        {salaryPrivate && revisions.length > 0 && (
+          <>
+            <div style={{ fontWeight: 700, fontSize: 13, margin: '18px 0 8px' }}>Salary month by month</div>
+            <SalaryMonthwise revisions={revisions} maxHeight="40vh" />
+          </>
         )}
       </>)}
     </Modal>

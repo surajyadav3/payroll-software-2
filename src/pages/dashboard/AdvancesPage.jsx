@@ -7,7 +7,7 @@ import { useAuth } from '@/context/AuthContext';
 import { useOutletView } from '@/context/OutletViewContext';
 import { listAdvances, createAdvance, updateAdvance, deleteAdvance } from '@/services/advanceService';
 import { listActiveEmployees } from '@/services/employeeService';
-import { fmt, getInitials, getAvatarColor, fullName, scopedToOutlet, isRaniwalaTenant, todayStr } from '@/lib/helpers';
+import { fmt, getInitials, getAvatarColor, fullName, scopedToOutlet, isRaniwalaTenant, isRaniwalaHrLogin, todayStr, monthLabel } from '@/lib/helpers';
 import { advanceEligibility, fmtYmd } from '@/lib/raniwalaPayroll';
 
 export default function AdvancesPage() {
@@ -35,7 +35,7 @@ export default function AdvancesPage() {
         listActiveEmployees(tenant.id),
       ]);
       setAdvances(scopedToOutlet(advsRes.data, outletProfileIds));
-      setEmployees(scopedToOutlet(empsRes.data, outletProfileIds, 'id'));
+      setEmployees(scopedToOutlet(empsRes.data, outletProfileIds, 'id').filter((e) => !(raniwala && isRaniwalaHrLogin(e))));
     } finally {
       setLoading(false);
     }
@@ -154,7 +154,14 @@ export default function AdvancesPage() {
                           <td>{fmt(a.amount)}</td>
                           <td>{fmt(a.emi)}/mo</td>
                           <td>{fmt(a.paid)}</td>
-                          <td>{fmt(a.balance)}</td>
+                          <td>
+                            {fmt(a.balance)}
+                            {(a.skip_months || []).length > 0 && (
+                              <div style={{ fontSize: 11, color: 'var(--warning)' }} title="Instalment skipped in these payroll months — each one moves the last instalment a month later">
+                                Skipped: {a.skip_months.map((k) => { const [y, m] = k.split('-').map(Number); return monthLabel(m - 1, y); }).join(', ')}
+                              </div>
+                            )}
+                          </td>
                           <td><span className={`badge ${a.status === 'Active' ? 'badge-warning' : 'badge-success'}`}>{a.status}</span></td>
                           <td>
                             {!isManager && <>

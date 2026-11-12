@@ -1,4 +1,4 @@
-// Shared plumbing for the AI edge functions (ai-assistant, ai-meeting-extract):
+// Shared plumbing for the AI edge functions (ai-assistant, ai-meeting-extract, meeting-finish):
 // caller auth, premium-feature check, daily cap + token accounting, and the
 // Anthropic client. Nothing here talks to Claude by itself.
 import { createClient, type SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
@@ -39,7 +39,7 @@ export type AiContext = {
  * company/outlet and reserves one request against today's cap.
  * Returns a ready context or an error Response.
  */
-export async function openAiContext(req: Request, featureKey: "ai_assistant" | "ai_meetings", usageFeature: "assistant" | "meetings", dailyCap: number)
+export async function openAiContext(req: Request, featureKey: "ai_assistant" | "ai_meetings" | "meeting_room", usageFeature: "assistant" | "meetings", dailyCap: number)
   : Promise<AiContext | Response> {
   const apiKey = Deno.env.get("ANTHROPIC_API_KEY");
   if (!apiKey) return json({ error: "AI is not configured yet. Ask your CrewCore administrator to add the AI key.", code: "not_configured" }, 503);

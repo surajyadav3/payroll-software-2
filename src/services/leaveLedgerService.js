@@ -87,6 +87,28 @@ export async function fetchTenantLeaveBalances(tenantId, profileIds = null) {
 }
 
 /**
+ * The tenant's whole leave ledger (every credit, deduction and HR +/- edit),
+ * read in pages — Master Report's Leave Summary sums it per employee, so the
+ * balance there is the same number Leave Balances and the app show.
+ */
+export async function fetchTenantLeaveLedger(tenantId) {
+  const PAGE = 1000;
+  const rows = [];
+  for (let from = 0; ; from += PAGE) {
+    const { data, error } = await supabase
+      .from('leave_ledger')
+      .select('profile_id, leave_type_id, entry_type, days, effective_date, note, created_by')
+      .eq('tenant_id', tenantId)
+      .order('id')
+      .range(from, from + PAGE - 1);
+    if (error) return { data: rows, error };
+    rows.push(...(data || []));
+    if (!data || data.length < PAGE) break;
+  }
+  return { data: rows, error: null };
+}
+
+/**
  * Leave balances on a date, per employee — the ledger summed up to `asOf`
  * ('YYYY-MM-DD'), for the payslip's Leave Balance box (balance on the last
  * day of the slip's month, so a later month's credit is not in it). Unlimited
@@ -178,6 +200,22 @@ export async function allocateLeave(profileId, leaveTypeId, days, note = '') {
     p_profile_id: profileId, p_leave_type_id: leaveTypeId, p_days: days, p_entry_type: 'Allocation', p_note: note,
   });
   return { error };
+}
+
+/**
+ * HR adds (positive days) or removes (negative days) the same number of days
+ * for many employees in one request — all of them or none. leaveTypeId null =
+ * Comp Off. Each employee gets the same ledger entry and notice as a single
+ * +/- change. Comp off never goes below 0: those employees are left as they
+ * are and come back in `skipped` (profile ids). `date` (YYYY-MM-DD, today or
+ * earlier) is the day the change is for — the employee sees the entry on
+ * that day in their leave statement and in the notice.
+ */
+export async function bulkAdjustLeave(profileIds, leaveTypeId, days, note = '', date = null) {
+  const { data, error } = await supabase.rpc('hr_bulk_adjust_leave', {
+    p_profile_ids: profileIds, p_leave_type_id: leaveTypeId, p_days: days, p_note: note, p_date: date,
+  });
+  return { applied: data?.applied ?? 0, skipped: data?.skipped ?? [], error };
 }
 
 /**

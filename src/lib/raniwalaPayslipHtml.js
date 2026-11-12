@@ -67,10 +67,10 @@ function partsActual(parts, r) {
  * arrears have no full-month figure.
  *
  * `ctc` is the employee's CTC as filled on the employee form
- * (employee_salaries.ctc). A month paid in parts (Sept 2026) shows that CTC
- * and not a CTC worked out from the month's pay (HR, 24 Oct 2026); with no
- * CTC filled (or not readable, e.g. an employee before
- * salary_visible_to_employee) the line is left off.
+ * (employee_salaries.ctc). Every slip shows that CTC and never a CTC worked
+ * out from the month's pay (HR, 24 Oct and 12 Nov 2026); with no CTC filled
+ * (or not readable, e.g. an employee before salary_visible_to_employee) the
+ * line is left off.
  *
  * `leave` is the employee's leave balance on the last day of the slip's month
  * ({ asOf: 'YYYY-MM-DD', rows: [{ name, days }] }, see
@@ -84,7 +84,6 @@ function partsActual(parts, r) {
 export function raniwalaSlipModel({ slip, breakdown, ctc = null, leave = null }) {
   const r = breakdown.raniwala || {};
   const parts = r.parts || [];
-  const inParts = parts.length > 0 || !!r.partOfMonth;
   // Slips processed before fullBasic/fullHra were stored: the same structure again.
   const structure = raniwalaStructure(r.grossSalary);
   const actualOf = parts.length
@@ -130,15 +129,17 @@ export function raniwalaSlipModel({ slip, breakdown, ctc = null, leave = null })
     totalDeductions: slip.total_deductions + slip.advance_deduction,
     net: slip.net_pay,
     netWords: rupeesInWords(slip.net_pay),
-    advance: r.advanceOpening > 0 ? { opening: r.advanceOpening, deducted: r.advanceDeducted, balance: r.advanceBalance } : null,
+    advance: r.advanceOpening > 0 ? { opening: r.advanceOpening, deducted: r.advanceDeducted, balance: r.advanceBalance, skipped: !!r.advanceSkipped } : null,
     contribution: {
       // Term and amount only, no rate or cap (HR, 24 Oct 2026).
       pfLabel: 'PF (Employer)',
       pf: r.pfEmployer || 0,
       esicLabel: 'ESIC (Employer)',
       esic: r.esicApplicable ? r.esicEmployer : null,
-      ctcLabel: inParts ? 'Monthly CTC' : 'CTC for the month',
-      ctc: inParts ? filledCtc : slip.gross_earnings + (r.pfEmployer || 0) + (r.esicEmployer || 0),
+      // Always the CTC HR filled for the employee, never one worked out
+      // from the month's earnings (HR, 12 Nov 2026); none filled = no line.
+      ctcLabel: 'CTC',
+      ctc: filledCtc,
     },
     leave: leave?.rows?.length ? { asOf: fmtYmd(leave.asOf), rows: leave.rows } : null,
   };
@@ -206,7 +207,8 @@ export const RANIWALA_SLIP_CSS = `.rw-slip{max-width:780px;margin:0 auto;padding
   .rw-tbl th,.rw-tbl td{padding:4px 5px}
 }
 @media print{
-  .rw-slip{max-width:none}
+  .rw-slip{max-width:none;break-inside:avoid}
+  .rw-box,.rw-net,.rw-tbl-wrap,.rw-grid,.rw-foot{break-inside:avoid}
   .rw-tools{display:none!important}
 }`;
 
@@ -255,7 +257,7 @@ function slipBody(m, { companyName, monthText, logoSrc, show = rupees, mask = fa
         ${m.leave.rows.map((l) => row(l.name, days(l.days))).join('')}
         <small>As on ${e(m.leave.asOf)}</small></div>` : ''}
       ${m.advance ? `<div class="rw-box"><div class="rw-th"><span>Advance</span><span>Amount</span></div>
-        ${row('Balance before', show(m.advance.opening))}${row('Deducted this month', show(m.advance.deducted))}${row('Advance balance', show(m.advance.balance))}</div>` : ''}
+        ${row('Balance before', show(m.advance.opening))}${row('Deducted this month', m.advance.skipped && !m.advance.deducted ? 'Skipped this month' : show(m.advance.deducted))}${row('Advance balance', show(m.advance.balance))}</div>` : ''}
       <div class="rw-box"><div class="rw-th"><span>Contribution</span><span>Amount</span></div>
         ${row(c.pfLabel, na(c.pf))}
         ${row(c.esicLabel, na(c.esic, c.esic != null))}
@@ -273,14 +275,40 @@ export function raniwalaSlipInnerHtml({ slip, breakdown, ctc = null, leave = nul
   });
 }
 
-/** The printable page: the same slip as the screen, on its own. */
+// The printable page is always ONE A4 page (HR, 12 Nov 2026): laid out at the
+// page's own width, then the whole slip is scaled down just enough when it
+// would run past the page (a two-run month with leave, advance and many pay
+// lines). A4 less the 10mm margins is 718 x 1047 CSS px; a little is kept spare.
+const PRINT_PAGE = { width: 718, height: 1025 };
+const FIT_SCRIPT = `(function(){
+  var W=${PRINT_PAGE.width},H=${PRINT_PAGE.height};
+  function fit(){
+    var b=document.body,w=document.querySelector('.rw-wrap');
+    if(!w)return;
+    b.style.width=W+'px';w.style.zoom='1';
+    var z=1;
+    for(var i=0;i<8;i++){
+      var h=b.getBoundingClientRect().height;
+      if(h<=H)break;
+      z=z*(H/h)*0.99;w.style.zoom=String(z);
+    }
+  }
+  window.addEventListener('beforeprint',fit);
+  window.addEventListener('load',function(){fit();if(window.__rwAutoPrint){window.focus();window.print();}});
+})();`;
+
+/**
+ * The printable page: the same slip as the screen, on its own, fitted to one
+ * A4 page whatever the slip holds.
+ */
 export function raniwalaPayslipHtml({ slip, breakdown, ctc = null, leave = null, companyName, monthText, assetBase = '', autoPrint = false }) {
   const m = raniwalaSlipModel({ slip, breakdown, ctc, leave });
   const e = escapeHtml;
   return `<!doctype html><html><head><meta charset="utf-8"><title>Payslip · ${e(slip.emp_name)} · ${e(monthText)}</title>
     <style>${RANIWALA_SLIP_CSS}
-    @page{size:A4;margin:12mm}html,body{margin:0;background:#fff}body{padding:16px}</style></head><body>
+    @page{size:A4;margin:10mm}html,body{margin:0;padding:0;background:#fff}body{margin:0 auto}
+    .rw-slip{max-width:none}</style></head><body>
     <div class="rw-wrap"><div class="rw-slip">${slipBody(m, { companyName, monthText, logoSrc: assetBase + RANIWALA_BRAND.wordmark })}</div></div>
-    ${autoPrint ? '<script>window.addEventListener("load",function(){window.focus();window.print();});</script>' : ''}
+    <script>${autoPrint ? 'window.__rwAutoPrint=true;' : ''}${FIT_SCRIPT}</script>
     </body></html>`;
 }

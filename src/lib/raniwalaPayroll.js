@@ -28,6 +28,10 @@ export const RANIWALA_RULES = {
   esicEmployerRate: 3.25,
   // Retention is a share of gross held back during probation.
   retentionOptions: [0, 5, 10],
+  // Probation is mandatory and at least this long (user, 12 Nov 2026). HR
+  // can extend it (a later probation end date); once it is over, retention
+  // stops on its own.
+  probationMonths: 6,
   // An advance can be given once the employee has completed this many months.
   advanceMinServiceMonths: 12,
 };
@@ -36,6 +40,37 @@ export const RANIWALA_RULES = {
 // 17 Oct 2026). The actual-gross deduction is the "Gross Advance" (HR,
 // 19 Oct 2026; was "Salary Adjustment") — not "Advance", which is the loan
 // recovery line.
+/**
+ * HR, 1 Nov 2026: the Factory outlet's overtime is paid on its own OT sheet,
+ * not in the monthly salary — from October 2026 the Factory staff's monthly
+ * pay (salary sheet + payslip) has no overtime at all. OT is worked out on the
+ * monthly gross, the actual gross where one is set (calcRaniwalaOtPay).
+ */
+export const isRaniwalaFactoryOutlet = (outletName) => /factory/i.test(outletName || '');
+export const factoryOtSeparate = (year, month) => year * 12 + month >= 2026 * 12 + 9;
+
+/**
+ * Compulsory PF and ESIC (HR, 9 and 12 Nov 2026), on the full-month Basic of
+ * the structure gross (employee_salaries.gross):
+ *   PF    Basic of Rs.25,000 or less, from October 2026 — every such
+ *         employee, HR's "PF applies" tick cannot switch it off. Above
+ *         Rs.25,000 the tick still decides. September 2026 and earlier are
+ *         on HR's ticks alone.
+ *   ESIC  Basic below Rs.21,000, in every month — always on, no tick can
+ *         switch it off. From Rs.21,000 there is no ESIC at all.
+ * `month` is 0-indexed.
+ */
+const pfMandatoryFrom = (year, month) => year * 12 + month >= 2026 * 12 + 9;
+const fullBasicOf = (gross) => raniwalaStructure(gross).basic;
+export const raniwalaPfMandatory = (gross, year, month) => {
+  const basic = fullBasicOf(gross);
+  return pfMandatoryFrom(year, month) && basic > 0 && basic <= RANIWALA_RULES.pfBasicCeiling;
+};
+export const raniwalaEsicMandatory = (gross) => {
+  const basic = fullBasicOf(gross);
+  return basic > 0 && basic < RANIWALA_RULES.esicBasicLimit;
+};
+
 export const RANIWALA_LABELS = {
   totalEarnings: 'Total Earnings Before Deductions',
   adjustment: 'Gross Advance',
@@ -217,14 +252,47 @@ export function raniwalaBreakup(gross, retentionPercent = 0, pfRule = 'new') {
 }
 
 /**
- * The date probation completes: the date HR set for payroll, else date of
- * joining + the employee's probation months. Null when neither is known —
- * the employee is then not treated as being on probation.
+ * The date probation completes: the date HR set for payroll (an extension, or
+ * any date HR typed), else date of joining + the employee's probation months,
+ * else joining + the mandatory 6 months. Null only without a joining date.
  */
 export function probationEndDate(emp, settings) {
   if (settings?.probation_end_date) return settings.probation_end_date;
-  if (emp?.join_date && num(emp?.probation_months) > 0) return addMonths(emp.join_date, num(emp.probation_months));
-  return null;
+  if (!emp?.join_date) return null;
+  const months = num(emp?.probation_months) > 0 ? num(emp.probation_months) : RANIWALA_RULES.probationMonths;
+  return addMonths(emp.join_date, months);
+}
+
+/** Whether HR has ever decided this employee's retention (None counts). */
+export const retentionDecided = (settings) => !!settings?.retention_set_at;
+
+/**
+ * Where one employee stands on probation + retention today, for the Master
+ * Report and the employee form:
+ *   probationEnd  probationEndDate()
+ *   onProbation   probation is not over today
+ *   extended      the end date is later than joining + the employee's months
+ *                 (or the mandatory 6) — HR extended it
+ *   percent       the rate HR chose (0 = None)
+ *   decided       HR has chosen (retentionDecided)
+ *   status        'taken' (on probation, rate set), 'not-filled' (on
+ *                 probation, never decided), 'none' (on probation, HR chose
+ *                 None), 'ended' (rate set, probation over → nothing taken),
+ *                 'completed' (probation over, no rate)
+ */
+export function retentionStatusToday({ emp, settings, today }) {
+  const probationEnd = probationEndDate(emp, settings);
+  const onProbation = !!probationEnd && probationEnd > today;
+  const standardEnd = emp?.join_date
+    ? addMonths(emp.join_date, num(emp?.probation_months) > 0 ? num(emp.probation_months) : RANIWALA_RULES.probationMonths)
+    : null;
+  const extended = !!(settings?.probation_end_date && standardEnd && settings.probation_end_date > standardEnd);
+  const percent = RANIWALA_RULES.retentionOptions.includes(num(settings?.retention_percent)) ? num(settings?.retention_percent) : 0;
+  const decided = retentionDecided(settings) || percent > 0;
+  let status;
+  if (onProbation) status = percent > 0 ? 'taken' : decided ? 'none' : 'not-filled';
+  else status = percent > 0 ? 'ended' : 'completed';
+  return { probationEnd, onProbation, extended, percent, decided, status };
 }
 
 /**
@@ -243,11 +311,96 @@ export function retentionFor({ percent, probationEnd, year, month }) {
   return { percent: chosen, chosen, state: 'active' };
 }
 
+/**
+ * The last payroll month retention is taken in: the month before the one
+ * probation completes in (retentionFor closes it from that month). `month`
+ * is 0-indexed; null when there is no probation end date.
+ */
+export function retentionLastMonth(probationEnd) {
+  if (!probationEnd) return null;
+  const [y, m] = probationEnd.split('-').map(Number);
+  return m === 1 ? { year: y - 1, month: 11 } : { year: y, month: m - 2 };
+}
+
+/** Payroll months from (year, month) through `last`, both counted; 0 when last is earlier. */
+export const monthsThrough = (year, month, last) =>
+  (last ? Math.max(0, (last.year - year) * 12 + (last.month - month) + 1) : 0);
+
+/**
+ * Where one employee stands on retention for a payroll month, for the
+ * Retention panel on Run Payroll:
+ *   'taken'  retention is taken this month
+ *   'needs'  HR has to act: a rate is set without a probation date, retention
+ *            was taken last month but none is set now, the employee is on
+ *            probation with no retention, or joined this / last month with none
+ *   'ended'  a rate is set but probation is over, so nothing is taken
+ *   null     nothing to show
+ * `retention` is retentionFor's result plus probationEnd; `prev` is last
+ * month's payslip retention { amount, percent } or null.
+ */
+export function retentionReview({ emp, retention, prev = null, year, month, decided = false }) {
+  const monthEnd = monthEndDate(year, month);
+  const { state, probationEnd } = retention;
+  if (state === 'active') return { group: 'taken' };
+  if (state === 'no-date') return { group: 'needs', reason: 'Rate set but no probation end date — nothing is taken until the date is filled' };
+  if (state === 'closed') {
+    return { group: 'ended', reason: `Probation completed ${fmtYmd(probationEnd)}` };
+  }
+  // HR chose None on purpose (retention_set_at) — nothing to ask.
+  if (decided) return null;
+  // HR never chose.
+  if (prev && num(prev.amount) > 0) {
+    const amount = `₹${Math.round(num(prev.amount)).toLocaleString('en-IN')}`;
+    return { group: 'needs', reason: `${num(prev.percent) ? `${num(prev.percent)}% ` : ''}(${amount}) was taken last month, none is set now`, prevPercent: num(prev.percent) };
+  }
+  if (probationEnd && probationEnd > monthEnd) {
+    return { group: 'needs', reason: `On probation till ${fmtYmd(probationEnd)}, retention not filled — pick None / 5% / 10%` };
+  }
+  const join = emp?.join_date;
+  if (join && join <= monthEnd) {
+    const prevMonthStart = month === 0 ? `${year - 1}-12-01` : `${year}-${pad(month)}-01`;
+    if (join >= prevMonthStart) return { group: 'needs', reason: `New joiner (${fmtYmd(join)}), no retention set` };
+  }
+  return null;
+}
+
 /** Whether an advance may be given: the employee must have completed one year. */
 export function advanceEligibility(joinDate, today) {
   if (!joinDate) return { eligible: false, eligibleOn: null };
   const eligibleOn = addMonths(joinDate, RANIWALA_RULES.advanceMinServiceMonths);
   return { eligible: eligibleOn <= today, eligibleOn };
+}
+
+/** 'YYYY-MM' of a payroll month (`month` 0-indexed), as advances.skip_months holds it. */
+export const advanceMonthKey = (year, month) => `${year}-${pad(month + 1)}`;
+
+/** Whether HR skipped this advance's instalment in the payroll month (0-indexed). */
+export const advanceSkipped = (adv, year, month) => (adv?.skip_months || []).includes(advanceMonthKey(year, month));
+
+/**
+ * The payroll month that takes an advance's last instalment, as { year, month }
+ * (0-indexed), counting from `year`/`month` — the first month not processed
+ * yet, when `balance` is still all owed. One month per instalment of
+ * balance / monthly deduction, and every skipped month on the way adds one
+ * (HR, 1 Nov 2026: skip October and October's instalment is taken in
+ * November, and so on). null when nothing is owed.
+ */
+export function advanceLastMonth(adv, year, month) {
+  const emi = num(adv?.emi);
+  const balance = num(adv?.balance);
+  if (!(emi > 0) || !(balance > 0)) return null;
+  let left = Math.ceil(balance / emi - 1e-9);
+  let y = year;
+  let m = month;
+  for (let guard = 0; guard < 600; guard += 1) {
+    if (!advanceSkipped(adv, y, m)) {
+      left -= 1;
+      if (left <= 0) return { year: y, month: m };
+    }
+    m += 1;
+    if (m > 11) { m = 0; y += 1; }
+  }
+  return null;
 }
 
 /**
@@ -271,11 +424,12 @@ export function actualGrossDiff(gross, actualGross, ratio) {
  *
  * PF is ticked per part (`pfOn`), and its ceiling is the part's rule
  * ('new' Rs.25,000, 'old' Rs.15,000 of Basic), applied to the Basic earned in
- * the part. ESIC has no switch: it follows the Basic alone — covered when the
- * full-month Basic is below Rs.21,000, on the Basic earned.
+ * the part. ESIC follows the Basic — covered when the full-month Basic is
+ * below Rs.21,000, on the Basic earned; always on (`esicOn` is only there
+ * for part lines stored before 12 Nov 2026).
  */
 export function raniwalaPartPay({
-  gross, paidDays, monthDays, pfOn = true, pfRule = 'new', otPay = 0, otHours = 0, actualGross = 0,
+  gross, paidDays, monthDays, pfOn = true, esicOn = true, pfRule = 'new', otPay = 0, otHours = 0, actualGross = 0,
 }) {
   const structure = raniwalaStructure(gross);
   const days = Math.max(0, num(paidDays));
@@ -294,10 +448,10 @@ export function raniwalaPartPay({
     otPay: Math.round(num(otPay)),
     otHours: num(otHours),
     pfOn,
-    esicOn: true,
+    esicOn,
     pfRule: rule.key,
     pf: pfOn ? raniwalaPf(basic, 1, rule.basicCeiling) : { capped: false, employee: 0, employer: 0 },
-    esic: raniwalaEsic(structure.basic, basic),
+    esic: esicOn ? raniwalaEsic(structure.basic, basic) : { applicable: false, employee: 0, employer: 0 },
     actualGross: actualGrossDiff(structure.gross, actualGross, ratio) ? num(actualGross) : 0,
     diff: actualGrossDiff(structure.gross, actualGross, ratio),
   };
@@ -315,7 +469,8 @@ export function raniwalaPartPay({
  *   probationEnd  probationEndDate(emp, settings)
  *   otPay/otHours approved overtime for the month
  *   additions     this month's salary_additions rows (arrear, incentive, dues…)
- *   advances      the employee's Active advances
+ *   advances      the employee's Active advances; one whose skip_months has
+ *                 this month takes no instalment (its balance moves on a month)
  *   parts         a month paid in two runs: each run's raniwalaPartPay result,
  *                 with its `label` ('1–16 Sep'). Paid days, Basic, HRA,
  *                 overtime, PF and ESIC are then the parts added up, and
@@ -347,8 +502,10 @@ export function calcRaniwalaPay({
   lateDays = 0, presentDays = null,
 }) {
   const structure = raniwalaStructure(gross);
-  const pfOn = settings?.pf_applicable !== false;
-  const pieces = parts || [raniwalaPartPay({ gross, paidDays, monthDays, pfOn, otPay, otHours, actualGross })];
+  const pfOn = raniwalaPfMandatory(gross, year, month) || settings?.pf_applicable !== false;
+  // ESIC follows the Basic alone (below Rs.21,000 = always on): no tick.
+  const esicOn = true;
+  const pieces = parts || [raniwalaPartPay({ gross, paidDays, monthDays, pfOn, esicOn, otPay, otHours, actualGross })];
   const total = (pick) => pieces.reduce((s, p) => s + pick(p), 0);
   const split = !!parts;
 
@@ -456,7 +613,10 @@ export function calcRaniwalaPay({
   const advanceOpening = openAdvances.reduce((s, a) => s + num(a.balance), 0);
   let advanceDue = 0;
   const advanceLines = [];
+  let advanceSkips = 0;
   openAdvances.forEach((a) => {
+    // HR skipped this month's instalment: nothing taken, the balance stays.
+    if (!fromSheet && advanceSkipped(a, year, month)) { advanceSkips += 1; return; }
     const due = Math.min(num(a.emi), num(a.balance));
     advanceDue += due;
     const take = Math.min(due, Math.max(0, left));
@@ -497,6 +657,7 @@ export function calcRaniwalaPay({
     advanceDeduction,
     advanceOpening,
     advanceBalance: advanceOpening - advanceDeduction,
+    advanceSkipped: advanceSkips > 0,
     shortfall: { tds: tdsSet - tds, advance: advanceDue - advanceDeduction },
     totalEarnings,
     totalDeductions,
@@ -572,6 +733,7 @@ export function raniwalaSlipDetails(pay, { emp, settings }) {
     advanceOpening: pay.advanceOpening,
     advanceDeducted: pay.advanceDeduction,
     advanceBalance: pay.advanceBalance,
+    ...(pay.advanceSkipped ? { advanceSkipped: true } : {}),
     // A month paid in two runs: what each run paid.
     ...(pay.parts ? { parts: pay.parts.map(partSlipDetails) } : {}),
   };

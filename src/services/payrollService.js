@@ -229,7 +229,52 @@ export async function revertPayroll(payrollId) {
   if (error) throw error;
 }
 
-/** Fetch payslips for a month (admin view). */
+/**
+ * Raniwala: the retention each payslip of a processed month took, as
+ * `{ [profile_id]: { amount, percent } }` (0-based `month`). Reads only those
+ * two numbers out of the breakdown, so it stays a small request. Empty when
+ * the month has no processed run.
+ */
+export async function fetchMonthRetention(tenantId, month, year) {
+  const { data, error } = await supabase
+    .from('payrolls')
+    .select('payslips(profile_id, amount:breakdown->raniwala->retentionAmount, percent:breakdown->raniwala->retentionPercent)')
+    .eq('tenant_id', tenantId)
+    .eq('month', month + 1)
+    .eq('year', year)
+    .eq('country_group', 'Compliance')
+    .maybeSingle();
+  const map = {};
+  (data?.payslips || []).forEach((s) => {
+    if (Number(s.amount) > 0) map[s.profile_id] = { amount: Number(s.amount), percent: Number(s.percent) || 0 };
+  });
+  return { data: map, error };
+}
+
+/**
+ * Raniwala: the retention held back so far per employee, over every processed
+ * month, as `{ [profile_id]: { total, months, last: { year, month } } }`
+ * (0-based month). Reads only the retention number out of each breakdown.
+ */
+export async function fetchRetentionTaken(tenantId) {
+  const { data, error } = await supabase
+    .from('payrolls')
+    .select('month, year, payslips(profile_id, amount:breakdown->raniwala->retentionAmount)')
+    .eq('tenant_id', tenantId)
+    .eq('country_group', 'Compliance');
+  const map = {};
+  (data || []).forEach((pr) => (pr.payslips || []).forEach((s) => {
+    const amount = Number(s.amount) || 0;
+    if (amount <= 0) return;
+    const m = map[s.profile_id] || (map[s.profile_id] = { total: 0, months: 0, last: null });
+    m.total += amount;
+    m.months += 1;
+    const at = { year: pr.year, month: pr.month - 1 };
+    if (!m.last || at.year * 12 + at.month > m.last.year * 12 + m.last.month) m.last = at;
+  }));
+  return { data: map, error };
+}
+
 /** Who already has a payslip for a month (0-based `month`) — ids only, for a "processed already" note. */
 export async function fetchPayslipProfileIds(tenantId, month, year) {
   const { data, error } = await supabase

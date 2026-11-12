@@ -58,6 +58,16 @@ export async function updateAdvance(id, { profile_id, type, amount, emi, paid, r
   return { error };
 }
 
+/**
+ * The payroll months ('YYYY-MM') whose instalment HR skipped (20261101_2).
+ * A skipped month takes nothing; the balance moves on a month. The DB
+ * refuses a month whose payroll is already processed for the employee.
+ */
+export async function setAdvanceSkipMonths(id, skipMonths) {
+  const { error } = await supabase.from('advances').update({ skip_months: skipMonths }).eq('id', id);
+  return { error };
+}
+
 export async function deleteAdvance(id) {
   const { error } = await supabase.from('advances').delete().eq('id', id);
   return { error };

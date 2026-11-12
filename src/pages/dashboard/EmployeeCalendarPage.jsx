@@ -1,4 +1,5 @@
 import React, { useEffect, useState, useCallback, useRef } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
 import * as XLSX from 'xlsx';
 import Header from '@/components/Header';
 import { showToast } from '@/components/Toast';
@@ -15,6 +16,8 @@ import {
 } from '@/lib/helpers';
 import ExtraHoursCell from '@/components/ExtraHoursCell';
 import { AttendanceContent } from '@/pages/employee/MyAttendancePage';
+import EditAttendanceDayModal from '@/components/EditAttendanceDayModal';
+import { useMonthPaidDays, paidDaysBox } from '@/hooks/useMonthPaidDays';
 
 function getFirstIn(punches) {
   return (punches || [])
@@ -56,7 +59,7 @@ const STATUS_COLOR = {
 const now = new Date();
 
 export default function EmployeeCalendarPage() {
-  const { tenant } = useAuth();
+  const { tenant, profile } = useAuth();
   const { outlets, outletProfileIds } = useOutletView();
   // Outlet lookup for weekly-off resolution — an outlet's own weekly_off_days
   // (e.g. Raniwala's Delhi outlet off Monday) overrides the tenant-wide
@@ -68,13 +71,19 @@ export default function EmployeeCalendarPage() {
   // own My Attendance screen, exactly as they see it).
   const [empLayout, setEmpLayout] = useState('table');
   const [employees, setEmployees] = useState([]);
-  const [selectedId, setSelectedId] = useState('');
+  // ?emp=<profile id>&month=YYYY-MM opens one employee's month (Low Attendance links here).
+  const [searchParams] = useSearchParams();
+  const linkMonth = /^\d{4}-\d{2}$/.test(searchParams.get('month') || '') ? searchParams.get('month') : null;
+  const [selectedId, setSelectedId] = useState(searchParams.get('emp') || '');
   const [records, setRecords] = useState([]);
   const [monthHolidays, setMonthHolidays] = useState([]);
   const [empProfile, setEmpProfile] = useState(null);
   const [earnedLeave, setEarnedLeave] = useState(null);
   const [loadingEmps, setLoadingEmps] = useState(true);
   const [loading, setLoading] = useState(false);
+  // Raniwala HR edits a day right here (20261031_2): { date, rec, status }.
+  const [editDay, setEditDay] = useState(null);
+  const [reloadKey, setReloadKey] = useState(0);
 
   // By-date mode: only absent/late employees for one selected date
   const [dateForList, setDateForList] = useState(dateStr(now));
@@ -82,8 +91,8 @@ export default function EmployeeCalendarPage() {
   const [dateHolidays, setDateHolidays] = useState([]);
   const [loadingDateList, setLoadingDateList] = useState(false);
   const [dateMonthAtt, setDateMonthAtt] = useState([]); // whole calendar month of dateForList, all employees — for the >3-late highlight
-  const [viewMonth, setViewMonth] = useState(now.getMonth()); // 0-based
-  const [viewYear, setViewYear] = useState(now.getFullYear());
+  const [viewMonth, setViewMonth] = useState(linkMonth ? Number(linkMonth.slice(5, 7)) - 1 : now.getMonth()); // 0-based
+  const [viewYear, setViewYear] = useState(linkMonth ? Number(linkMonth.slice(0, 4)) : now.getFullYear());
   const [searchTerm, setSearchTerm] = useState('');
   const [showDropdown, setShowDropdown] = useState(false);
   const searchRef = useRef(null);
@@ -155,7 +164,7 @@ export default function EmployeeCalendarPage() {
       if (error) showToast(error.message, 'error');
       else setRecords(data || []);
     }).finally(() => setLoading(false));
-  }, [selectedId, viewMonth, viewYear]);
+  }, [selectedId, viewMonth, viewYear, reloadKey]);
 
   // The month's holidays — a holiday of the employee's outlet is not an absence.
   useEffect(() => {
@@ -264,6 +273,7 @@ export default function EmployeeCalendarPage() {
   const selectedEmp = employees.find((e) => e.id === selectedId);
   const selectedOutlet = outletById[selectedEmp?.outlet_id];
   const raniwala = isRaniwalaTenant(tenant);
+  const canEdit = raniwala && ['admin', 'superadmin'].includes(profile?.role);
 
   // Build days for the selected month, latest first, skipping future dates
   // and the days before the employee joined.
@@ -283,11 +293,21 @@ export default function EmployeeCalendarPage() {
 
   const days = buildDays();
 
+  // As Run Payroll pays the month: weekly offs the sandwich rule turned into
+  // an absence / leave, and (Raniwala) the paid days so far.
+  const monthPay = useMonthPaidDays({
+    tenant, employee: selectedEmp, outlet: selectedOutlet, year: viewYear, month: viewMonth, reloadKey,
+  });
+  const paidBox = paidDaysBox(monthPay);
+
   // A day with no attendance row: the employee's outlet holiday, their weekly
-  // off, else an absence.
+  // off, else an absence. A weekly off / holiday the sandwich rule took (or,
+  // with no present day in the month, every one of them) is Absent / Leave.
   const dayStatus = (rec, dayObj, date) => rec?.status
-    || (holidayForEmployee(monthHolidays, date, selectedEmp, selectedOutlet) ? 'Holiday'
-      : isTenantWeeklyOff(dayObj, tenant, selectedOutlet, selectedEmp) ? 'Weekend' : 'Absent');
+    || (monthPay.absent.has(date) ? 'Absent' : monthPay.leave.has(date) ? 'Leave'
+      : holidayForEmployee(monthHolidays, date, selectedEmp, selectedOutlet) ? 'Holiday'
+      : isTenantWeeklyOff(dayObj, tenant, selectedOutlet, selectedEmp) ? 'Weekend'
+        : 'Absent');
 
   // Month summary stats. An untouched weekly off is skipped, but one the
   // employee actually punched on counts like any other worked day.
@@ -299,8 +319,8 @@ export default function EmployeeCalendarPage() {
       }
       stats.compOff += Number(rec.comp_off_credit) || 0;
     }
-    if (!rec && dayStatus(rec, dayObj, date) !== 'Absent') return;
-    const s = rec?.status;
+    const s = dayStatus(rec, dayObj, date);
+    if (!rec && s !== 'Absent' && s !== 'Leave') return;
     if (s === 'Present') stats.present++;
     else if (s === 'Late') { stats.present++; stats.late++; }
     else if (s === 'Half Day') stats.halfDay++;
@@ -374,6 +394,11 @@ export default function EmployeeCalendarPage() {
         <button className={`btn ${viewMode === 'date' ? 'btn-primary' : 'btn-outline'}`} onClick={() => setViewMode('date')}>
           By Date (Absent &amp; Late)
         </button>
+        {raniwala && (
+          <Link className="btn btn-outline" to="/low-attendance" title="Employees present few or no days in a month, with their paid days">
+            Low Attendance
+          </Link>
+        )}
       </div>
 
       {viewMode === 'date' && (
@@ -596,6 +621,8 @@ export default function EmployeeCalendarPage() {
               key={selectedId}
               employee={selectedEmp}
               readOnly
+              reloadKey={reloadKey}
+              onEditDay={canEdit ? (date, rec, status) => setEditDay({ date, rec, status }) : undefined}
               initialMonth={viewMonth}
               initialYear={viewYear}
               onMonthChange={(m, y) => { setViewMonth(m); setViewYear(y); }}
@@ -619,8 +646,9 @@ export default function EmployeeCalendarPage() {
                   ...(selectedEmp?.overtime_applicable ? [['OT Hours (payable)', stats.otHours, 'var(--success)', false]] : []),
                   ['Comp Off Earned', stats.compOff, 'var(--purple)', false],
                 ] : []),
-              ].map(([label, val, color, flagged]) => (
-                <div key={label} style={{
+                ...(paidBox ? [[paidBox.label, paidBox.value, 'var(--success)', false, paidBox.title, paidBox.note]] : []),
+              ].map(([label, val, color, flagged, title, note]) => (
+                <div key={label} title={title} style={{
                   textAlign: 'center', minWidth: 52,
                   ...(flagged ? { background: 'var(--danger-light, #fee2e2)', borderRadius: 8, padding: '4px 8px' } : {}),
                 }}>
@@ -628,6 +656,7 @@ export default function EmployeeCalendarPage() {
                     {val}{flagged && <i className="fas fa-exclamation-triangle" style={{ marginLeft: 6, fontSize: 14 }} title={`More than ${MONTHLY_LATE_HIGHLIGHT_LIMIT} late days this month`} />}
                   </div>
                   <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>{label}</div>
+                  {note && <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>{note}</div>}
                 </div>
               ))}
               <div style={{ marginLeft: 'auto', textAlign: 'right', alignSelf: 'center' }}>
@@ -650,12 +679,13 @@ export default function EmployeeCalendarPage() {
                     <th>Hours</th>
                     {raniwala && <th>Extra Hours</th>}
                     <th>Early/Late</th>
+                    {canEdit && <th />}
                   </tr>
                 </thead>
                 <tbody>
                   {days.length === 0 ? (
                     <tr>
-                      <td colSpan={raniwala ? 8 : 7} style={{ textAlign: 'center', padding: 40, color: 'var(--text-muted)' }}>
+                      <td colSpan={(raniwala ? 8 : 7) + (canEdit ? 1 : 0)} style={{ textAlign: 'center', padding: 40, color: 'var(--text-muted)' }}>
                         No data for {monthLabel(viewMonth, viewYear)}.
                       </td>
                     </tr>
@@ -667,22 +697,36 @@ export default function EmployeeCalendarPage() {
                     const clockInSource = rec ? getFirstInSource(rec.punches) : null;
                     const clockOutSource = rec ? getLastOutSource(rec.punches) : null;
                     const status = dayStatus(rec, dayObj, date);
-                    const color = STATUS_COLOR[status];
+                    // Raniwala: leave = light blue pill, dark blue "On Leave" text, same as the calendar tile.
+                    const rwLeave = raniwala && status === 'Leave';
+                    // A weekly off / holiday the paid-days rules took (no row of its own).
+                    const offTaken = !rec && (monthPay.absent.has(date) || monthPay.leave.has(date));
+                    const color = rwLeave ? '#1E3A8A' : STATUS_COLOR[status];
 
                     return (
                       <tr key={date} style={!rec && (status === 'Weekend' || status === 'Holiday') ? { opacity: 0.55 } : undefined}>
                         <td style={{ fontFamily: 'monospace', fontSize: 13 }}>{date}</td>
                         <td style={{ fontSize: 12, color: isWeekend ? 'var(--text-muted)' : undefined }}>{dayName}</td>
                         <td>
-                          <span style={{
+                          <span title={offTaken
+                            ? (monthPay.neverPresent && status === 'Absent'
+                              ? 'Not paid: no present day this month'
+                              : `Off day counted as ${status === 'Absent' ? 'absent (unpaid)' : 'leave'} by the sandwich rule`)
+                            : undefined}
+                            style={{
                             display: 'inline-block', padding: '2px 8px', borderRadius: 12,
                             fontSize: 11, fontWeight: 600,
-                            background: color ? `${color}22` : 'var(--bg-card)',
+                            background: rwLeave ? '#DBEAFE' : color ? `${color}22` : 'var(--bg-card)',
                             color: color || 'var(--text-muted)',
-                            border: `1px solid ${color || 'var(--border)'}`,
+                            border: `1px solid ${rwLeave ? '#93C5FD' : color || 'var(--border)'}`,
                           }}>
-                            {status}
+                            {rwLeave ? 'On Leave' : status}
                           </span>
+                          {offTaken && (
+                            <div style={{ fontSize: 10, color: 'var(--text-muted)', marginTop: 2 }}>
+                              {monthPay.neverPresent && status === 'Absent' ? 'No present day' : 'Sandwich'}
+                            </div>
+                          )}
                         </td>
                         <td style={{ fontFamily: 'monospace', fontSize: 13, color: 'var(--success)' }}>
                           {clockIn ? fmtTime12(clockIn) : '—'}
@@ -721,6 +765,14 @@ export default function EmployeeCalendarPage() {
                             <span style={{ color: 'var(--text-muted)' }}>—</span>
                           )}
                         </td>
+                        {canEdit && (
+                          <td style={{ textAlign: 'right' }}>
+                            <button className="btn btn-outline btn-sm" title="Change this day's status (Present / Late / Half Day / Absent / Grace)"
+                              onClick={() => setEditDay({ date, rec, status })}>
+                              <i className="fas fa-pen" /> Edit
+                            </button>
+                          </td>
+                        )}
                       </tr>
                     );
                   })}
@@ -731,6 +783,16 @@ export default function EmployeeCalendarPage() {
         )}
       </div>
       )}
+
+      <EditAttendanceDayModal
+        show={!!editDay}
+        onClose={() => setEditDay(null)}
+        employee={selectedEmp}
+        date={editDay?.date}
+        rec={editDay?.rec}
+        currentStatus={editDay?.status}
+        onSaved={() => setReloadKey((k) => k + 1)}
+      />
     </div>
   );
 }

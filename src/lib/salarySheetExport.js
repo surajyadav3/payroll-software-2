@@ -90,8 +90,91 @@ function sumOf(records, key) {
   return records.reduce((t, r) => t + (Number(r[key]) || 0), 0);
 }
 
+// ── Column formulas ─────────────────────────────────────────────────────────
+// A formula is written with column names in braces, e.g.
+// '{TOTAL EARNINGS} - {TOTAL DEDUCTIONS}', using + - * / < > ( ) and the
+// Excel functions ROUND, MIN, MAX, IF, AND. In each sheet the names become
+// that line's cells (N() around each, so a blank cell counts as 0; a column
+// the sheet does not have counts as 0), so HR clicks a cell and sees how it
+// is worked out. A line only gets the formula when it gives exactly the
+// figure payroll worked out for it — a line worked out another way (a
+// two-run month, PF switched off, an arrear deduction…) keeps the figure.
+
+/** Excel's ROUND: half away from zero, on the 15 significant digits Excel keeps. */
+function excelRound(x, digits = 0) {
+  const p = 10 ** digits;
+  const y = Number((Math.abs(x) * p).toPrecision(15));
+  return (Math.sign(x) * Math.round(y)) / p;
+}
+
+const FUNCS = {
+  ROUND: (x, d = 0) => excelRound(x, d),
+  MIN: (...a) => Math.min(...a),
+  MAX: (...a) => Math.max(...a),
+  IF: (c, a, b = false) => (c ? a : b),
+  AND: (...a) => a.every(Boolean),
+};
+
+/** Works a formula out for one line; `get(name)` gives a column's number. */
+export function evalFormula(formula, get) {
+  const tokens = formula.match(/\{[^}]+\}|\d+(?:\.\d+)?|[A-Z]+|<=|>=|<>|[-+*/(),<>=]/g) || [];
+  let i = 0;
+  const peek = () => tokens[i];
+  const next = () => tokens[i++];
+  const expect = (t) => { if (next() !== t) throw new Error(`Formula "${formula}": expected ${t}`); };
+  const primary = () => {
+    const t = next();
+    if (t === undefined) throw new Error(`Formula "${formula}" ends too early`);
+    if (t === '(') { const v = compare(); expect(')'); return v; }
+    if (t === '-') return -primary();
+    if (t[0] === '{') return get(t.slice(1, -1));
+    if (/^\d/.test(t)) return Number(t);
+    const fn = FUNCS[t];
+    if (!fn) throw new Error(`Formula "${formula}": unknown ${t}`);
+    expect('(');
+    const args = [];
+    if (peek() !== ')') { args.push(compare()); while (peek() === ',') { next(); args.push(compare()); } }
+    expect(')');
+    return fn(...args);
+  };
+  const product = () => {
+    let v = primary();
+    while (peek() === '*' || peek() === '/') v = next() === '*' ? v * primary() : v / primary();
+    return v;
+  };
+  const sum = () => {
+    let v = product();
+    while (peek() === '+' || peek() === '-') v = next() === '+' ? v + product() : v - product();
+    return v;
+  };
+  const compare = () => {
+    const v = sum();
+    const op = peek();
+    if (!['<', '>', '<=', '>=', '=', '<>'].includes(op)) return v;
+    next();
+    const w = sum();
+    return { '<': v < w, '>': v > w, '<=': v <= w, '>=': v >= w, '=': v === w, '<>': v !== w }[op];
+  };
+  const v = compare();
+  if (i !== tokens.length) throw new Error(`Formula "${formula}": unexpected ${peek()}`);
+  return v;
+}
+
+/** The Excel formula for one line: each {NAME} -> N(<cell>), or 0 when the sheet has no such column. */
+const excelFormula = (formula, refOf) =>
+  formula.replace(/\{([^}]+)\}/g, (_, k) => (refOf(k) ? `N(${refOf(k)})` : '0')).replace(/\s+/g, '');
+
+/** The formula as HR reads it: [COLUMN NAME] with × ÷ − signs. */
+export const readableFormula = (formula) => formula
+  .split(/(\{[^}]+\})/)
+  .map((part) => (part.startsWith('{')
+    ? `[${part.slice(1, -1)}]`
+    : part.replace(/\*/g, ' × ').replace(/\//g, ' ÷ ').replace(/-/g, ' − ').replace(/\+/g, ' + ').replace(/,/g, ', ').replace(/\s+/g, ' ')))
+  .join('')
+  .replace(/\(\s+/g, '(').replace(/\s+\)/g, ')').trim();
+
 /** One table sheet: title, section band, header with filters, data, blank row, total row. */
-function addTableSheet(wb, name, keys, records, { title, subtitle, unit = 'employees', sections, strongKeys }) {
+function addTableSheet(wb, name, keys, records, { title, subtitle, unit = 'employees', sections, strongKeys, formulas = null, headerNotes = null }) {
   const ws = wb.addWorksheet(name, { properties: { defaultRowHeight: 16 } });
   const sectionOf = sectionMap(sections);
   const strong = new Set(strongKeys || []);
@@ -100,11 +183,38 @@ function addTableSheet(wb, name, keys, records, { title, subtitle, unit = 'emplo
   headerRow(ws, keys, sectionOf);
   ws.columns = keys.map((k) => ({ key: k, width: WIDTHS[k] || Math.min(Math.max(k.length + 2, 11), 16) }));
 
+  // Hover note on each header: what the column is and its formula.
+  if (headerNotes || formulas) {
+    const header = ws.getRow(TITLE_ROWS + 1);
+    keys.forEach((k, j) => {
+      const meaning = headerNotes?.[k];
+      const formula = formulas?.[k];
+      if (!meaning && !formula) return;
+      header.getCell(j + 1).note = [meaning, formula ? `Formula: = ${readableFormula(formula)}` : '']
+        .filter(Boolean).join('\n\n');
+    });
+  }
+
+  const colOf = new Map(keys.map((k, j) => [k, ws.getColumn(j + 1).letter]));
+  // As Excel sees it: text / blank = 0, a column not on this sheet = 0.
+  const numberOf = (rec) => (k) => (colOf.has(k) ? Number(rec[k]) || 0 : 0);
+  // The cell for a column: its formula when that gives the line's figure.
+  const valueFor = (rec, k, rowNo) => {
+    const v = rec[k] ?? '';
+    const formula = formulas?.[k];
+    if (!formula || typeof v !== 'number') return v;
+    let worked;
+    try { worked = evalFormula(formula, numberOf(rec)); } catch { return v; }
+    if (typeof worked !== 'number' || !Number.isFinite(worked) || Math.abs(worked - v) > 0.005) return v;
+    return { formula: excelFormula(formula, (name) => (colOf.has(name) ? `${colOf.get(name)}${rowNo}` : null)), result: v };
+  };
+
   records.forEach((rec, i) => {
-    const row = ws.getRow(TITLE_ROWS + 2 + i);
+    const rowNo = TITLE_ROWS + 2 + i;
+    const row = ws.getRow(rowNo);
     keys.forEach((k, j) => {
       const c = row.getCell(j + 1);
-      c.value = rec[k] ?? '';
+      c.value = valueFor(rec, k, rowNo);
       c.border = BOX;
       if (i % 2 === 1) c.fill = ZEBRA_FILL;
       if (isMoneyKey(k)) c.numFmt = MONEY;
@@ -143,16 +253,140 @@ function addTableSheet(wb, name, keys, records, { title, subtitle, unit = 'emplo
   return ws;
 }
 
-/** "How to read": every column, the section it sits in and what it means. */
-function addNotesSheet(wb, name, notes, sections, title) {
+/**
+ * A totals block on the Summary sheet, from `startRow`: a heading, a header
+ * row, one line per label (employees, monthly CTC, budget = net pay) and a
+ * total row. By default one line per department. Returns the row after the
+ * total row; the sheet keeps its own filter.
+ */
+function departmentBlock(ws, startRow, records, { ctcKey, budgetKey }, {
+  heading: headingText = 'DEPARTMENT-WISE TOTALS',
+  labelCol = 'DEPARTMENT',
+  labelOf = (r) => String(r.DEPARTMENT || '').trim() || 'No department',
+  order = null,
+  unit = ['department', 'departments'],
+  budgetCol = 'DEPARTMENT BUDGET (NET PAY)',
+} = {}) {
+  const DEPT_COLS = [labelCol, 'EMPLOYEES', 'MONTHLY CTC', budgetCol];
+  const byDept = new Map();
+  records.forEach((r) => {
+    const d = labelOf(r);
+    if (!byDept.has(d)) byDept.set(d, []);
+    byDept.get(d).push(r);
+  });
+  const rank = (d) => (order ? order.indexOf(d) : 0);
+  const lines = [...byDept]
+    .sort(([a], [b]) => rank(a) - rank(b) || a.localeCompare(b))
+    .map(([d, list]) => [d, list.length, sumOf(list, ctcKey), sumOf(list, budgetKey)]);
+
+  ws.mergeCells(startRow, 1, startRow, DEPT_COLS.length);
+  const heading = ws.getCell(startRow, 1);
+  heading.value = headingText;
+  heading.font = { bold: true, color: { argb: 'FFFFFFFF' }, size: 10 };
+  heading.fill = HEADER_FILL;
+  heading.alignment = { vertical: 'middle', horizontal: 'center' };
+
+  const head = ws.getRow(startRow + 1);
+  DEPT_COLS.forEach((k, i) => {
+    const c = head.getCell(i + 1);
+    c.value = k;
+    c.font = { bold: true, size: 10 };
+    c.fill = solid('FFD9E1F2');
+    c.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
+    c.border = BOX;
+  });
+  head.height = 32;
+
+  const firstData = startRow + 2;
+  lines.forEach((vals, i) => {
+    const row = ws.getRow(firstData + i);
+    vals.forEach((v, j) => {
+      const c = row.getCell(j + 1);
+      c.value = v;
+      c.border = BOX;
+      if (i % 2 === 1) c.fill = ZEBRA_FILL;
+      if (j >= 2) c.numFmt = MONEY;
+      if (j === 3) c.font = { bold: true };
+    });
+  });
+
+  const lastData = firstData + lines.length - 1;
+  const total = ws.getRow(lastData + 1);
+  const totals = [
+    `TOTAL · ${lines.length} ${lines.length === 1 ? unit[0] : unit[1]}`,
+    records.length, sumOf(records, ctcKey), sumOf(records, budgetKey),
+  ];
+  totals.forEach((v, j) => {
+    const c = total.getCell(j + 1);
+    const col = ws.getColumn(j + 1).letter;
+    c.value = j >= 1 && lines.length ? { formula: `SUM(${col}${firstData}:${col}${lastData})`, result: v } : v;
+    if (j >= 2) c.numFmt = MONEY;
+    c.font = { bold: true };
+    c.fill = TOTAL_FILL;
+    c.border = BOX;
+  });
+  [3, 4].forEach((n) => { ws.getColumn(n).width = Math.max(ws.getColumn(n).width || 0, 16); });
+  return lastData + 2;
+}
+
+/**
+ * The Summary sheet's budget part, from `startRow`. With `split` (outlet ->
+ * block name, e.g. Factory / Office) each block gets its own department-wise
+ * table, then one line per block with the grand total; without it, one
+ * department-wise table for everyone.
+ */
+function budgetBlocks(ws, startRow, groups, departmentTotals) {
+  const { split, splitOrder = null } = departmentTotals;
+  const all = groups.flatMap((g) => g.records);
+  if (!split) return departmentBlock(ws, startRow, all, departmentTotals);
+  const blockOf = new Map();
+  groups.forEach((g) => {
+    const name = split(g.outlet);
+    if (!blockOf.has(name)) blockOf.set(name, []);
+    blockOf.get(name).push(...g.records);
+  });
+  const rank = (n) => (splitOrder ? splitOrder.indexOf(n) : 0);
+  const blocks = [...blockOf].sort(([a], [b]) => rank(a) - rank(b) || a.localeCompare(b));
+  let row = startRow;
+  blocks.forEach(([name, records]) => {
+    row = departmentBlock(ws, row, records, departmentTotals, {
+      heading: `${name.toUpperCase()} — DEPARTMENT-WISE TOTALS`,
+      budgetCol: `${name.toUpperCase()} BUDGET (NET PAY)`,
+    }) + 2;
+  });
+  if (blocks.length > 1) {
+    const recordBlock = new Map(blocks.flatMap(([name, records]) => records.map((r) => [r, name])));
+    departmentBlock(ws, row, all, departmentTotals, {
+      heading: 'TOTAL BUDGET — ' + blocks.map(([n]) => n.toUpperCase()).join(' + '),
+      labelCol: 'UNIT',
+      labelOf: (r) => recordBlock.get(r),
+      order: blocks.map(([n]) => n),
+      unit: ['unit', 'units'],
+      budgetCol: 'TOTAL BUDGET (NET PAY)',
+    });
+  }
+  return row;
+}
+
+/** "How to read": every column, the section it sits in, what it means and its formula. */
+function addNotesSheet(wb, name, notes, sections, title, formulas = null) {
   const ws = wb.addWorksheet(name);
   const sectionOf = sectionMap(sections);
-  ws.columns = [{ width: 18 }, { width: 34 }, { width: 90 }];
-  ws.mergeCells(1, 1, 1, 3);
+  const cols = formulas ? 4 : 3;
+  ws.columns = [{ width: 18 }, { width: 34 }, { width: 80 }, ...(formulas ? [{ width: 70 }] : [])];
+  ws.mergeCells(1, 1, 1, cols);
   ws.getCell(1, 1).value = `${title} — how to read this sheet`;
   ws.getCell(1, 1).font = { bold: true, size: 14, color: { argb: 'FF1F3864' } };
+  if (formulas) {
+    ws.mergeCells(2, 1, 2, cols);
+    ws.getCell(2, 1).value = 'Columns with a formula are worked out in the sheet: click a cell to see it, or hover over the column header. '
+      + 'A line worked out another way (a two-run month, PF switched off, the old PF rule, an arrear deduction) holds the figure itself.';
+    ws.getCell(2, 1).font = { italic: true, size: 10, color: { argb: 'FF595959' } };
+    ws.getCell(2, 1).alignment = { wrapText: true };
+    ws.getRow(2).height = 30;
+  }
   const head = ws.getRow(3);
-  ['SECTION', 'COLUMN', 'WHAT IT MEANS'].forEach((h, i) => {
+  ['SECTION', 'COLUMN', 'WHAT IT MEANS', ...(formulas ? ['FORMULA IN THE SHEET'] : [])].forEach((h, i) => {
     const c = head.getCell(i + 1);
     c.value = h;
     c.font = { bold: true, color: { argb: 'FFFFFFFF' } };
@@ -171,7 +405,12 @@ function addNotesSheet(wb, name, notes, sections, title) {
     row.getCell(2).font = { bold: true };
     row.getCell(3).value = meaning;
     row.getCell(3).alignment = { wrapText: true, vertical: 'top' };
-    [1, 2, 3].forEach((n) => { row.getCell(n).border = BOX; });
+    if (formulas) {
+      row.getCell(4).value = formulas[column] ? `= ${readableFormula(formulas[column])}` : '';
+      row.getCell(4).font = { name: 'Consolas', size: 10, color: { argb: 'FF1F3864' } };
+      row.getCell(4).alignment = { wrapText: true, vertical: 'top' };
+    }
+    for (let n = 1; n <= cols; n++) row.getCell(n).border = BOX;
   });
   ws.views = [{ state: 'frozen', ySplit: 3 }];
 }
@@ -186,10 +425,19 @@ function addNotesSheet(wb, name, notes, sections, title) {
  *   sections  [{ title: 'EARNINGS', color, tint, keys: ['BASIC', …] }] — the
  *             column order of every sheet; a key no record has is left out
  *   summaryKeys  rupee columns to total per outlet on the Summary sheet
+ *   departmentTotals  { ctcKey, budgetKey } — adds a department-wise table
+ *             (monthly CTC + budget = net pay) to the Summary sheet; with one
+ *             outlet the Summary sheet holds only that table. `split`
+ *             (outlet -> block name) + `splitOrder` give each block (e.g.
+ *             Factory, Office) its own table plus a total-budget table
  *   strongKeys   columns printed in bold (e.g. NET PAY)
- *   notes     [[column, meaning]] for the "How to read" sheet
+ *   notes     [[column, meaning]] for the "How to read" sheet and the
+ *             column headers' hover notes
+ *   formulas  { column: '{BASIC} + {HRA}' } — worked out in the employee
+ *             sheets as Excel formulas (see evalFormula), shown on the
+ *             header notes and the "How to read" sheet
  */
-export function buildSalaryWorkbook(ExcelJS, { groups, allRecords = null, allNote = null, title, subtitle, sections, summaryKeys, strongKeys, notes }) {
+export function buildSalaryWorkbook(ExcelJS, { groups, allRecords = null, allNote = null, title, subtitle, sections, summaryKeys, departmentTotals = null, strongKeys, notes, formulas = null }) {
   const wb = new ExcelJS.Workbook();
   wb.creator = 'CrewCore HRMS';
   wb.created = new Date();
@@ -198,25 +446,38 @@ export function buildSalaryWorkbook(ExcelJS, { groups, allRecords = null, allNot
   const present = new Set(all.flatMap((r) => Object.keys(r)));
   const keys = sections.flatMap((s) => s.keys).filter((k) => present.has(k));
   const opts = { sections, strongKeys };
+  // Employee sheets: formulas in the cells + a note on every header.
+  const lineOpts = { ...opts, formulas, headerNotes: notes ? Object.fromEntries(notes) : null };
 
   if (groups.length > 1) {
     // Summary: one line per outlet.
-    const sumKeys = ['OUTLET', 'EMPLOYEES', ...summaryKeys];
+    const sumKeys = ['OUTLET', 'EMPLOYEES', ...summaryKeys.filter((k) => present.has(k))];
     const summary = groups.map((g) => ({
       OUTLET: g.outlet,
       EMPLOYEES: g.records.length,
-      ...Object.fromEntries(summaryKeys.map((k) => [k, sumOf(g.records, k)])),
+      ...Object.fromEntries(summaryKeys.filter((k) => present.has(k)).map((k) => [k, sumOf(g.records, k)])),
     }));
     const ws = addTableSheet(wb, sheetName('Summary', used), sumKeys, summary, { ...opts, title, subtitle: `${subtitle} · outlet-wise totals`, unit: 'outlets' });
     ws.getColumn(1).width = 28;
+    // Department-wise below the outlet table (its total row + 2 blank rows).
+    if (departmentTotals) budgetBlocks(ws, TITLE_ROWS + 1 + summary.length + 5, groups, departmentTotals);
 
-    addTableSheet(wb, sheetName('All Outlets', used), keys, allRecords || all, { ...opts, title, subtitle: `${subtitle} · ${allNote || 'all outlets (filter the OUTLET column for one)'}` });
+    addTableSheet(wb, sheetName('All Outlets', used), keys, allRecords || all, { ...lineOpts, title, subtitle: `${subtitle} · ${allNote || 'all outlets (filter the OUTLET column for one)'}` });
+  } else if (departmentTotals) {
+    // One outlet: the Summary sheet is the department-wise table alone.
+    const ws = wb.addWorksheet(sheetName('Summary', used));
+    titleBlock(ws, 4, title, `${subtitle} · department-wise totals`);
+    ws.getColumn(1).width = 28;
+    ws.getColumn(2).width = 11;
+    budgetBlocks(ws, TITLE_ROWS, groups, departmentTotals);
   }
   groups.forEach((g) => {
-    const outletKeys = groups.length > 1 ? keys.filter((k) => k !== 'OUTLET') : keys;
-    addTableSheet(wb, sheetName(g.outlet, used), outletKeys, g.records, { ...opts, title, subtitle: `${subtitle} · ${g.outlet}` });
+    // An outlet's sheet has only the columns its lines have (Factory: no OT).
+    const has = new Set(g.records.flatMap((r) => Object.keys(r)));
+    const outletKeys = (groups.length > 1 ? keys.filter((k) => k !== 'OUTLET') : keys).filter((k) => has.has(k));
+    addTableSheet(wb, sheetName(g.outlet, used), outletKeys, g.records, { ...lineOpts, title, subtitle: `${subtitle} · ${g.outlet}` });
   });
-  if (notes?.length) addNotesSheet(wb, sheetName('How to read', used), notes.filter(([k]) => present.has(k)), sections, title);
+  if (notes?.length) addNotesSheet(wb, sheetName('How to read', used), notes.filter(([k]) => present.has(k)), sections, title, formulas);
   return wb;
 }
 

@@ -1,20 +1,31 @@
 import { useQueryClient } from '@tanstack/react-query';
-import { Bell, BellOff, CheckSquare, Hash, Lock, MessageSquareReply, MoreHorizontal, Pencil, Trash2, Users, X } from 'lucide-react';
+import { Bell, BellOff, BellRing, Check, CheckCheck, CheckSquare, Download, FileText, Hash, Lock, MessageSquareReply, MoreHorizontal, Pencil, Pin, PinOff, Trash2, Users, X } from 'lucide-react';
+import { useNotifications } from '@/context/NotificationContext';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useDismiss } from '@/crew/lib/use-dismiss';
 import { Composer, RichText } from '@/crew/components/work/Composer';
 import { PeoplePicker } from '@/crew/components/work/PeoplePicker';
 import { Avatar, Button, cx, Drawer, Field, Select, Skeleton, TextField, useToast } from '@/crew/components/ui';
 import { api, ApiError } from '@/crew/lib/api';
+import { useAuth } from '@/crew/lib/auth';
+import { fileUrl, fmtSize, removeChatFiles, uploadChatFile, useRoomSignals } from '@/crew/lib/chatLive';
 import { useCrewFeatures } from '@/crew/lib/features';
 import { fmtDate } from '@/crew/lib/format';
 import { COLUMNS, PRIORITY, STATUS_LABEL, useChannel, useMessages, useProjects, useThread } from '@/crew/lib/work';
 const QUICK = ['👍', '❤️', '😂', '🎉', '✅', '👀'];
 const fmtClock = (iso) => new Date(iso).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
 const dayOf = (iso) => iso.slice(0, 10);
-/** One conversation: messages (live), composer, threads, reactions, and turning messages into tasks. */
-export function Conversation({ channelId, onOpenTask, focusMessageId, hideHeader }) {
+const CHAT_TYPES = new Set(['chat_message', 'chat_mention', 'chat_reply']);
+/**
+ * One conversation: messages (live), composer, threads, reactions, files, pins, seen and typing,
+ * and turning messages into tasks.
+ */
+export function Conversation({ channelId, onOpenTask, focusMessageId, hideHeader, online }) {
     const channel = useChannel(channelId);
+    const { me } = useAuth();
+    const live = useRoomSignals(channelId);
+    const bell = useNotifications();
+    const [pinsOpen, setPinsOpen] = useState(false);
     const msgs = useMessages(channelId);
     const qc = useQueryClient();
     const toast = useToast();
@@ -46,11 +57,19 @@ export function Conversation({ channelId, onOpenTask, focusMessageId, hideHeader
     useEffect(() => {
         if (!c?.member || !count)
             return;
-        void api(`/work/channels/${channelId}/read`, { method: 'POST', body: {} }).then(() => qc.invalidateQueries({ queryKey: ['work', 'channels'] }));
+        void api(`/work/channels/${channelId}/read`, { method: 'POST', body: {} }).then(() => {
+            void qc.invalidateQueries({ queryKey: ['work', 'channels'] });
+            live.signal('read');
+            // The server cleared this conversation's chat notifications: refresh the bell and the
+            // Messages badge only when it actually showed one (no extra reads otherwise).
+            if (bell?.notifications?.some((n) => !n.is_read && n.related_id === channelId && CHAT_TYPES.has(n.type))) void bell.refresh?.();
+        });
+        // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [channelId, count, c?.member, qc]);
-    async function send(body, mentions, threadRootId = null) {
+    async function send(body, mentions, attachments = [], threadRootId = null) {
         try {
-            await api(`/work/channels/${channelId}/messages`, { method: 'POST', body: { body, mentions, threadRootId, clientKey: crypto.randomUUID() } });
+            await api(`/work/channels/${channelId}/messages`, { method: 'POST', body: { body, mentions, attachments, threadRootId, clientKey: crypto.randomUUID() } });
+            live.signal('sent');
             atBottom.current = true;
             // Our own change is read back at once (the live push would bring it a moment later).
             void msgs.pull();
@@ -75,10 +94,17 @@ export function Conversation({ channelId, onOpenTask, focusMessageId, hideHeader
             toast('danger', e instanceof ApiError ? e.message : 'Could not do that.');
         }
     }
-    async function setMuted(muted) {
-        await act(`/work/channels/${channelId}`, 'PATCH', { muted });
+    async function setNotify(notify) {
+        await act(`/work/channels/${channelId}`, 'PATCH', { notify });
         void qc.invalidateQueries({ queryKey: ['work', 'channel', channelId] });
+        void qc.invalidateQueries({ queryKey: ['work', 'channels'] });
     }
+    const uploader = me ? (file) => uploadChatFile(me.tenant.id, channelId, file) : undefined;
+    // Seen: when each other member last read this conversation (live updates on top of the last load).
+    const readers = (c?.readers ?? []).map((r) => ({ ...r, lastReadAt: live.reads[r.employeeId] && live.reads[r.employeeId] > (r.lastReadAt ?? '') ? live.reads[r.employeeId] : r.lastReadAt }));
+    const lastMine = [...msgs.messages].reverse().find((m) => m.mine && !m.deleted && m.kind === 'text');
+    const seenBy = lastMine && c?.readers ? readers.filter((r) => r.lastReadAt && r.lastReadAt >= lastMine.createdAt) : [];
+    const otherOnline = c?.kind === 'direct' && c.people?.length === 1 && online?.has(c.people[0].employeeId);
     return (<div className="flex h-full min-h-0">
       <div className="flex min-w-0 flex-1 flex-col">
         {!hideHeader && (<div className="flex items-center gap-3 border-b border-border px-5 py-3">
@@ -86,9 +112,10 @@ export function Conversation({ channelId, onOpenTask, focusMessageId, hideHeader
                 <span className="rounded-lg bg-bg-subtle p-1.5 text-fg-muted">{c.kind === 'direct' ? <Users className="size-4"/> : c.kind === 'private' ? <Lock className="size-4"/> : <Hash className="size-4"/>}</span>
                 <div className="min-w-0 flex-1">
                   <div className="truncate font-semibold text-fg">{c.title}</div>
-                  <div className="truncate text-xs text-fg-muted">{c.topic ?? (c.kind === 'direct' ? 'Direct message' : `${c.memberCount} members`)}{c.project ? ` · project ${c.project.key}` : ''}</div>
+                  <div className="truncate text-xs text-fg-muted">{otherOnline ? <span className="text-success-text">● Online</span> : (c.topic ?? (c.kind === 'direct' ? 'Direct message' : `${c.memberCount} members`))}{c.project ? ` · project ${c.project.key}` : ''}</div>
                 </div>
-                {c.member && <button onClick={() => void setMuted(!c.muted)} className="rounded-lg p-2 text-fg-muted hover:bg-bg-subtle" title={c.muted ? 'Unmute' : 'Mute notifications'}>{c.muted ? <BellOff className="size-4"/> : <Bell className="size-4"/>}</button>}
+                {c.pinnedCount > 0 && <button onClick={() => setPinsOpen(true)} className="flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs text-fg-muted hover:bg-bg-subtle" title="Pinned messages"><Pin className="size-4"/>{c.pinnedCount}</button>}
+                {c.member && <NotifyMenu value={c.notify} kind={c.kind} onChange={(v) => void setNotify(v)}/>}
               </>) : <Skeleton className="h-8 w-48"/>}
           </div>)}
         <div ref={scroller} onScroll={(e) => { const el = e.currentTarget; atBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80; }} className="min-h-0 flex-1 overflow-y-auto px-3 py-4 scroll-quiet">
@@ -104,15 +131,20 @@ export function Conversation({ channelId, onOpenTask, focusMessageId, hideHeader
             return (<div key={m.id}>
                 {newDay && <DaySeparator iso={m.createdAt}/>}
                 <MessageRow m={m} grouped={!!grouped} focused={m.id === focusMessageId} onOpenTask={onOpenTask} onThread={() => setThread(m.id)} onTask={features.tasks ? () => setToTask(m) : undefined} onAct={act}/>
+                {m.id === lastMine?.id && c?.readers && (<div className="flex items-center justify-end gap-1 px-3 text-[11px] text-fg-subtle">
+                    {seenBy.length ? <><CheckCheck className="size-3.5 text-brand-text"/>{c.kind === 'direct' && c.people?.length === 1 ? 'Seen' : `Seen by ${seenBy.length === readers.length ? 'everyone' : seenBy.map((r) => r.name.split(' ')[0]).join(', ')}`}</> : <><Check className="size-3.5"/>Sent</>}
+                  </div>)}
               </div>);
         })}
         </div>
+        <div className="h-5 px-5 text-xs italic text-fg-muted">{live.typingNames.length ? `${live.typingNames.slice(0, 3).join(', ')} ${live.typingNames.length === 1 ? 'is' : 'are'} typing…` : ''}</div>
         <div className="border-t border-border p-3">
           {c && !c.member && c.kind === 'public' && <div className="mb-2 text-center text-xs text-fg-muted">You are viewing #{c.name}. Sending a message joins it.</div>}
-          {c?.archived ? <div className="rounded-xl bg-bg-subtle p-3 text-center text-sm text-fg-muted">This channel is archived.</div> : <Composer key={channelId} draftKey={`channel:${channelId}`} onSend={(b, m) => send(b, m)} placeholder={c ? `Message ${c.title}` : undefined}/>}
+          {c?.archived ? <div className="rounded-xl bg-bg-subtle p-3 text-center text-sm text-fg-muted">This channel is archived.</div> : <Composer key={channelId} draftKey={`channel:${channelId}`} onSend={(b, m, a) => send(b, m, a)} uploader={uploader} onTyping={() => live.signal('typing')} placeholder={c ? `Message ${c.title}` : undefined}/>}
         </div>
       </div>
-      {thread && <ThreadPanel rootId={thread} onClose={() => setThread(null)} onSend={(b, m) => send(b, m, thread)} onOpenTask={onOpenTask} onAct={act}/>}
+      {thread && <ThreadPanel rootId={thread} onClose={() => setThread(null)} onSend={(b, m, a) => send(b, m, a, thread)} uploader={uploader} onOpenTask={onOpenTask} onAct={act}/>}
+      <PinsDrawer channelId={channelId} open={pinsOpen} onClose={() => setPinsOpen(false)} onAct={act}/>
       <MakeTask message={toTask} onClose={() => setToTask(null)} onCreated={(id) => { setToTask(null); onOpenTask(id); void qc.invalidateQueries({ queryKey: ['work'] }); }}/>
     </div>);
 }
@@ -151,7 +183,11 @@ function MessageRow({ m, grouped, focused, onOpenTask, onThread, onTask, onAct, 
         {m.deleted ? <div className="text-sm italic text-fg-subtle">Message deleted</div> : editing ? (<form onSubmit={(e) => { e.preventDefault(); void onAct(`/work/messages/${m.id}`, 'PATCH', { body: text }).then(() => setEditing(false)); }} className="space-y-1">
             <textarea value={text} onChange={(e) => setText(e.target.value)} rows={2} autoFocus className="w-full rounded-xl border border-border bg-surface px-3 py-2 text-sm text-fg outline-none focus:border-brand"/>
             <div className="flex gap-2"><Button size="sm" type="submit">Save</Button><Button size="sm" variant="ghost" type="button" onClick={() => { setEditing(false); setText(m.body); }}>Cancel</Button></div>
-          </form>) : (<div className="text-sm leading-relaxed text-fg"><RichText body={m.body} mentioned={m.mentioned}/>{m.editedAt && <span className="ml-1 text-[11px] text-fg-subtle">(edited)</span>}</div>)}
+          </form>) : (<>
+            {(m.body || m.editedAt) && <div className="text-sm leading-relaxed text-fg"><RichText body={m.body} mentioned={m.mentioned}/>{m.editedAt && <span className="ml-1 text-[11px] text-fg-subtle">(edited)</span>}</div>}
+            {m.attachments?.length > 0 && <Attachments files={m.attachments}/>}
+          </>)}
+        {m.pinned && !inThread && <div className="mt-1 flex items-center gap-1 text-[11px] text-warning-text"><Pin className="size-3"/>Pinned{m.pinnedBy ? ` by ${m.pinnedBy}` : ''}</div>}
         {m.task && <TaskChip task={m.task} onOpen={() => onOpenTask(m.task.id)}/>}
         {m.reactions.length > 0 && (<div className="mt-1 flex flex-wrap gap-1">
             {m.reactions.map((r) => (<button key={r.emoji} onClick={() => void onAct(`/work/messages/${m.id}/reactions`, 'POST', { emoji: r.emoji })} className={cx('flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs transition', r.mine ? 'border-brand bg-brand-surface text-brand-text' : 'border-border text-fg-muted hover:border-border-strong')}>
@@ -169,8 +205,9 @@ function MessageRow({ m, grouped, focused, onOpenTask, onThread, onTask, onAct, 
                   <div className="flex gap-0.5 border-b border-border px-1 pb-1">{QUICK.map((e) => <button key={e} onClick={() => { setMenu(false); void onAct(`/work/messages/${m.id}/reactions`, 'POST', { emoji: e }); }} className="rounded-lg px-1.5 py-1 hover:bg-bg-subtle">{e}</button>)}</div>
                   {!inThread && onThread && <MenuItem icon={MessageSquareReply} onClick={() => { setMenu(false); onThread(); }}>Reply in thread</MenuItem>}
                   {!m.task && onTask && <MenuItem icon={CheckSquare} onClick={() => { setMenu(false); onTask(); }}>Make it a task</MenuItem>}
+                  {m.kind === 'text' && <MenuItem icon={m.pinned ? PinOff : Pin} onClick={() => { setMenu(false); void onAct(`/work/messages/${m.id}/pin`, 'POST', { pinned: !m.pinned }); }}>{m.pinned ? 'Unpin' : 'Pin to conversation'}</MenuItem>}
                   {m.mine && <MenuItem icon={Pencil} onClick={() => { setMenu(false); setEditing(true); }}>Edit</MenuItem>}
-                  {m.mine && <MenuItem icon={Trash2} danger onClick={() => { setMenu(false); void onAct(`/work/messages/${m.id}`, 'DELETE'); }}>Delete</MenuItem>}
+                  {m.mine && <MenuItem icon={Trash2} danger onClick={() => { setMenu(false); void removeChatFiles((m.attachments ?? []).filter((a) => a.path).map((a) => a.path)); void onAct(`/work/messages/${m.id}`, 'DELETE'); }}>Delete</MenuItem>}
                 </div>
               </>)}
           </div>
@@ -180,7 +217,7 @@ function MessageRow({ m, grouped, focused, onOpenTask, onThread, onTask, onAct, 
 function MenuItem({ icon: I, children, onClick, danger }) {
     return <button onClick={onClick} className={cx('flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-sm', danger ? 'text-danger-text hover:bg-danger-surface' : 'text-fg hover:bg-bg-subtle')}><I className="size-4"/>{children}</button>;
 }
-function ThreadPanel({ rootId, onClose, onSend, onOpenTask, onAct }) {
+function ThreadPanel({ rootId, onClose, onSend, onOpenTask, onAct, uploader }) {
     const t = useThread(rootId);
     return (<aside className="flex w-full max-w-sm shrink-0 flex-col border-l border-border bg-surface">
       <div className="flex items-center justify-between border-b border-border px-4 py-3"><span className="font-semibold text-fg">Thread</span><button onClick={onClose} className="rounded-lg p-1.5 text-fg-muted hover:bg-bg-subtle" aria-label="Close thread"><X className="size-4"/></button></div>
@@ -191,7 +228,7 @@ function ThreadPanel({ rootId, onClose, onSend, onOpenTask, onAct }) {
             {t.data.replies.map((r, i) => <MessageRow key={r.id} m={r} grouped={i > 0 && t.data.replies[i - 1].author?.employeeId === r.author?.employeeId && r.kind === 'text' && t.data.replies[i - 1].kind === 'text'} onOpenTask={onOpenTask} onAct={onAct} inThread/>)}
           </>)}
       </div>
-      <div className="border-t border-border p-3"><Composer key={rootId} draftKey={`thread:${rootId}`} onSend={onSend} placeholder="Reply…" compact autoFocus/></div>
+      <div className="border-t border-border p-3"><Composer key={rootId} draftKey={`thread:${rootId}`} onSend={onSend} uploader={uploader} placeholder="Reply…" compact autoFocus/></div>
     </aside>);
 }
 function MakeTask({ message, onClose, onCreated }) {
@@ -237,5 +274,80 @@ function MakeTask({ message, onClose, onCreated }) {
             <TextField label="Due" type="date" value={f.dueDate} onChange={(e) => setF({ ...f, dueDate: e.target.value })}/>
           </div>
         </form>)}
+    </Drawer>);
+}
+
+/** Who gets notified about this conversation: everything, mentions and replies, or nothing. */
+const NOTIFY = [
+    ['all', 'All new messages', BellRing],
+    ['mentions', 'Mentions and replies only', Bell],
+    ['none', 'Nothing', BellOff],
+];
+function NotifyMenu({ value, kind, onChange }) {
+    const [open, setOpen] = useState(false);
+    const ref = useDismiss(open, () => setOpen(false));
+    const current = NOTIFY.find((n) => n[0] === value) ?? NOTIFY[1];
+    const Icon = current[2];
+    return (<div ref={ref} className="relative">
+      <button onClick={() => setOpen((o) => !o)} className="rounded-lg p-2 text-fg-muted hover:bg-bg-subtle" title={`Notifications: ${current[1]}`} aria-label="Notification settings"><Icon className="size-4"/></button>
+      {open && (<div className="absolute right-0 z-40 mt-1 w-64 rounded-xl border border-border bg-surface p-1 shadow-3">
+          <div className="px-2 py-1 text-[11px] font-semibold uppercase tracking-wider text-fg-subtle">Notify me about</div>
+          {NOTIFY.map(([k, l, I]) => (<button key={k} onClick={() => { setOpen(false); onChange(k); }} className={cx('flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-sm', value === k ? 'bg-brand-surface text-brand-text' : 'text-fg hover:bg-bg-subtle')}>
+              <I className="size-4"/>{l}
+            </button>))}
+          <button onClick={() => { setOpen(false); onChange('default'); }} className="mt-1 w-full rounded-lg px-2 py-1.5 text-left text-xs text-fg-muted hover:bg-bg-subtle">Reset to default ({kind === 'direct' || kind === 'private' ? 'all messages' : 'mentions only'})</button>
+        </div>)}
+    </div>);
+}
+
+/** Photos inline (click for full size), other files as download chips; expired files stay listed. */
+function Attachments({ files }) {
+    return (<div className="mt-1.5 flex flex-wrap gap-2">
+      {files.map((f, i) => (f.expired ? (<span key={i} className="flex items-center gap-2 rounded-xl border border-dashed border-border px-3 py-2 text-xs text-fg-subtle"><FileText className="size-4"/>{f.name} · removed after 90 days</span>)
+            : f.type?.startsWith('image/') ? <ImageFile key={f.path} f={f}/> : <FileChip key={f.path} f={f}/>))}
+    </div>);
+}
+function useFileUrl(path) {
+    const [url, setUrl] = useState(null);
+    useEffect(() => {
+        let on = true;
+        if (path) void fileUrl(path).then((u) => { if (on) setUrl(u); });
+        return () => { on = false; };
+    }, [path]);
+    return url;
+}
+function ImageFile({ f }) {
+    const url = useFileUrl(f.path);
+    const ratio = f.w && f.h ? f.w / f.h : 4 / 3;
+    return (<a href={url ?? undefined} target="_blank" rel="noreferrer noopener" className="block overflow-hidden rounded-xl border border-border bg-bg-subtle" style={{ width: Math.min(280, 200 * ratio), aspectRatio: ratio }}>
+      {url ? <img src={url} alt={f.name} loading="lazy" className="size-full object-cover"/> : <Skeleton className="size-full"/>}
+    </a>);
+}
+function FileChip({ f }) {
+    const url = useFileUrl(f.path);
+    return (<a href={url ?? undefined} target="_blank" rel="noreferrer noopener" download={f.name} className="flex max-w-xs items-center gap-2.5 rounded-xl border border-border bg-surface px-3 py-2 shadow-1 transition hover:border-brand">
+      <span className="rounded-lg bg-brand-surface p-1.5 text-brand-text"><FileText className="size-4"/></span>
+      <span className="min-w-0 flex-1"><span className="block truncate text-sm text-fg">{f.name}</span><span className="text-xs text-fg-subtle">{fmtSize(f.size ?? 0)}</span></span>
+      <Download className="size-4 shrink-0 text-fg-muted"/>
+    </a>);
+}
+
+function PinsDrawer({ channelId, open, onClose, onAct }) {
+    const [rows, setRows] = useState(null);
+    useEffect(() => {
+        if (!open) return;
+        setRows(null);
+        void api(`/work/channels/${channelId}/pins`).then((r) => setRows(r.data)).catch(() => setRows([]));
+    }, [open, channelId]);
+    return (<Drawer open={open} onClose={onClose} title="Pinned messages" subtitle="Important messages everyone in this conversation can find again.">
+      {!rows ? <Skeleton className="h-32"/> : rows.length === 0 ? <p className="text-sm text-fg-muted">Nothing pinned.</p> : (<div className="space-y-3">
+          {rows.map((m) => (<div key={m.id} className="rounded-xl border border-border p-3">
+              <div className="mb-1 flex items-center gap-2 text-xs text-fg-muted"><span className="font-semibold text-fg">{m.author?.name}</span>{fmtDate(m.createdAt.slice(0, 10), { day: 'numeric', month: 'short' })} · {fmtClock(m.createdAt)}
+                <button onClick={() => { void onAct(`/work/messages/${m.id}/pin`, 'POST', { pinned: false }); setRows((r) => r.filter((x) => x.id !== m.id)); }} className="ml-auto flex items-center gap-1 hover:text-fg"><PinOff className="size-3.5"/>Unpin</button>
+              </div>
+              {m.body && <div className="text-sm text-fg"><RichText body={m.body} mentioned={m.mentioned}/></div>}
+              {m.attachments?.length > 0 && <Attachments files={m.attachments}/>}
+            </div>))}
+        </div>)}
     </Drawer>);
 }

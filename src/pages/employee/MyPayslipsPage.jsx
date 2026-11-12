@@ -8,6 +8,7 @@ import { fetchLeaveBalancesAsOf } from '@/services/leaveLedgerService';
 import { monthEndDate, parseBreakdown } from '@/lib/raniwalaPayroll';
 import { fmt, monthLabel } from '@/lib/helpers';
 import RaniwalaPayslip from '@/components/payroll/RaniwalaPayslip';
+import { raniwalaPayslipHtml } from '@/lib/raniwalaPayslipHtml';
 
 // Masks a formatted amount behind ₹ •••••• until revealed
 function Amt({ value, show }) {
@@ -156,7 +157,24 @@ export default function MyPayslipsPage() {
               {breakdown.raniwala ? (
                 <RaniwalaPayslip
                   slip={slip} breakdown={breakdown} ctc={mySalary?.ctc} leave={myLeave} companyName={tenant?.company_name} monthText={monthLabel(month, year)} mask={!showAmounts}
-                  action={<button className="btn btn-outline btn-sm" onClick={() => window.print()}><i className="fas fa-print" /> Print</button>}
+                  // The slip's own printable page: always one A4 page (not this screen, which runs over).
+                  action={(
+                    <button
+                      className="btn btn-outline btn-sm" disabled={!showAmounts}
+                      title={showAmounts ? 'Print or save as PDF (one page)' : 'Reveal the amounts first'}
+                      onClick={() => {
+                        const w = window.open('', '', 'width=760,height=900');
+                        if (!w) return;
+                        w.document.write(raniwalaPayslipHtml({
+                          slip, breakdown, ctc: mySalary?.ctc, leave: myLeave, companyName: tenant?.company_name,
+                          monthText: monthLabel(month, year), assetBase: window.location.origin, autoPrint: true,
+                        }));
+                        w.document.close();
+                      }}
+                    >
+                      <i className="fas fa-print" /> Print
+                    </button>
+                  )}
                 />
               ) : (
               <div className="payslip">

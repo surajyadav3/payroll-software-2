@@ -10,7 +10,8 @@ import {
   listMyRegularizeRequests,
 } from '@/services/attendanceService';
 import { listHolidays, getOutlet } from '@/services/tenantService';
-import { todayStr, dateStr, fmtTime12, fmtDuration, monthLabel, isTenantWeeklyOff, holidayForEmployee, isBeforeJoining, regularizeMinDate, regularizeWindowLabel, earlyLateGraceNotice, earlyLateDayNote, comparePunches, fmtPunchTime12 } from '@/lib/helpers';
+import { useMonthPaidDays, paidDaysBox } from '@/hooks/useMonthPaidDays';
+import { todayStr, dateStr, fmtTime12, fmtDuration, monthLabel, isTenantWeeklyOff, holidayForEmployee, isBeforeJoining, regularizeMinDate, regularizeWindowLabel, earlyLateGraceNotice, earlyLateDayNote, comparePunches, fmtPunchTime12, isRaniwalaTenant } from '@/lib/helpers';
 import RegularizeExtensionNotice from '@/components/RegularizeExtensionNotice';
 import { useOnAttendanceChanged } from '@/lib/attendanceEvents';
 
@@ -18,8 +19,10 @@ const REQ_COLOR = { Approved: 'var(--success)', Rejected: 'var(--danger)', Pendi
 
 // `employee` lets HR open this exact employee view for someone else (Employee
 // Calendar → "As Employee Sees"); `readOnly` then hides the regularize action,
-// which only the employee files for themselves.
-export function AttendanceContent({ employee = null, readOnly = false, initialMonth, initialYear, onMonthChange } = {}) {
+// which only the employee files for themselves. `onEditDay(date, rec, status)`
+// (Raniwala HR on Employee Calendar) adds an Edit Attendance button to the
+// day panel; bumping `reloadKey` reloads the month after HR's save.
+export function AttendanceContent({ employee = null, readOnly = false, initialMonth, initialYear, onMonthChange, onEditDay, reloadKey = 0 } = {}) {
   const { profile: authProfile, tenant } = useAuth();
   const profile = employee || authProfile;
   const [attMonth, setAttMonth]       = useState(initialMonth ?? new Date().getMonth());
@@ -55,7 +58,7 @@ export function AttendanceContent({ employee = null, readOnly = false, initialMo
     setMyRecords(data || []);
   }, [profile, tenant, attMonth, attYear]);
 
-  useEffect(() => { fetchMyAttendance(); }, [fetchMyAttendance]);
+  useEffect(() => { fetchMyAttendance(); }, [fetchMyAttendance, reloadKey]);
 
   const fetchMyReqs = useCallback(async () => {
     if (!profile) return;
@@ -88,6 +91,11 @@ export function AttendanceContent({ employee = null, readOnly = false, initialMo
   }, [tenant, profile]);
 
   useEffect(() => { fetchHolidayData(); }, [fetchHolidayData]);
+
+  // Weekly offs the sandwich rule made Absent (unpaid) or Leave, as Run Payroll pays them.
+  // Raniwala: also the month's paid days so far, as Run Payroll counts them.
+  const monthPay = useMonthPaidDays({ tenant, employee: profile, outlet: myOutlet, year: attYear, month: attMonth, reloadKey });
+  const paidBox = paidDaysBox(monthPay);
 
   const openReqModal = () => {
     const dayPunches = [...(myRecords.find((r) => r.date === selectedDate)?.punches || [])]
@@ -146,6 +154,7 @@ export function AttendanceContent({ employee = null, readOnly = false, initialMo
   const firstDay    = new Date(attYear, attMonth, 1).getDay();
   const daysInMonth = new Date(attYear, attMonth + 1, 0).getDate();
   const calendarCells = [];
+  const raniwala = isRaniwalaTenant(tenant);
   // myRequests is newest-first, so the first one seen per date is the latest.
   const latestReqByDate = {};
   for (const r of myRequests) if (!latestReqByDate[r.date]) latestReqByDate[r.date] = r;
@@ -176,10 +185,18 @@ export function AttendanceContent({ employee = null, readOnly = false, initialMo
     const worked   = rec && (Number(rec.total_hours) > 0 || rec.status === 'Pending Approval');
     if (isFuture || (!rec && isBeforeJoining(profile, ds))) { cls = 'future'; }
     else if (worked)    { cls = rec.status?.toLowerCase().replace(/\s/g, '-') || 'present'; hoursStr = fmtDuration(rec.total_hours); }
+    // An off day (weekly off or holiday) the sandwich rule took, or not paid
+    // because there is no present day in the month (3 Nov 2026).
+    else if ((holiday || isWeekend) && !rec && monthPay.absent.has(ds)) { cls = 'absent'; hoursStr = monthPay.neverPresent ? 'Unpaid' : 'Sandwich'; }
+    else if ((holiday || isWeekend) && !rec && monthPay.leave.has(ds)) { cls = 'leave'; hoursStr = 'Sandwich'; }
     else if (holiday)   { cls = 'holiday'; hoursStr = holiday.name; }
     else if (isWeekend) { cls = 'weekend'; }
     else if (rec)       { cls = rec.status?.toLowerCase().replace(/\s/g, '-') || 'present'; if (rec.total_hours) hoursStr = fmtDuration(rec.total_hours); }
     else                { cls = 'absent'; }
+    // Raniwala: a leave day reads "On Leave" on its light blue tile.
+    if (raniwala && cls === 'leave' && !hoursStr) hoursStr = 'On Leave';
+    // Raniwala: the day that used the month's grace is a full grey tile.
+    if (raniwala && !isFuture && rec?.early_late_graced) cls += ' graced';
     if (isToday) cls += ' today';
     if (ds === selectedDate) cls += ' selected';
 
@@ -219,9 +236,17 @@ export function AttendanceContent({ employee = null, readOnly = false, initialMo
   const summary = { present: 0, absent: 0, halfDay: 0, late: 0, leaves: 0, totalHours: 0, earlyLate: 0, earlyLateGraced: 0, mispunch: 0 };
   for (let d = 1; d <= daysInMonth; d++) {
     const date = new Date(attYear, attMonth, d);
-    if (date > today || isTenantWeeklyOff(date, tenant, myOutlet, profile)) continue;
+    if (date > today) continue;
     const ds = dateStr(date);
-    if (isBeforeJoining(profile, ds) || holidayForEmployee(approvedHolidays, ds, profile, myOutlet)) continue;
+    if (isTenantWeeklyOff(date, tenant, myOutlet, profile)
+      || (!isBeforeJoining(profile, ds) && holidayForEmployee(approvedHolidays, ds, profile, myOutlet))) {
+      // An untouched weekly off / holiday is skipped, unless the sandwich rule took it.
+      const rec = myRecords.find((r) => r.date === ds);
+      if (!rec && monthPay.absent.has(ds)) summary.absent++;
+      else if (!rec && monthPay.leave.has(ds)) summary.leaves++;
+      continue;
+    }
+    if (isBeforeJoining(profile, ds)) continue;
     const rec = myRecords.find((r) => r.date === ds);
     if (!rec?.status) { if (date < today) summary.absent++; continue; }
     if (rec.status === 'Present')  summary.present++;
@@ -246,6 +271,13 @@ export function AttendanceContent({ employee = null, readOnly = false, initialMo
   const graceNotice = earlyLateGraceNotice(
     tenant, myRecords, attMonth === today.getMonth() && attYear === today.getFullYear(),
   );
+  // HR's Edit Attendance (Employee Calendar): the day's status as shown.
+  const canEditDay = !!onEditDay && selectedDate && selectedDate <= todayStr() && !isBeforeJoining(profile, selectedDate);
+  const selectedStatus = selectedRec?.status
+    || (monthPay.absent.has(selectedDate) ? 'Absent' : monthPay.leave.has(selectedDate) ? 'Leave'
+      : holidayForEmployee(holidays.filter((h) => h.status === 'Approved'), selectedDate, profile, myOutlet) ? 'Holiday'
+      : selectedDate && isTenantWeeklyOff(new Date(selectedDate + 'T00:00:00'), tenant, myOutlet, profile) ? 'Weekend'
+        : 'Absent');
   const selectedLabel = selectedDate
     ? new Date(selectedDate + 'T00:00:00').toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' })
     : '';
@@ -270,6 +302,13 @@ export function AttendanceContent({ employee = null, readOnly = false, initialMo
           </div>
           <div className="att-summary-item"><div className="att-s-val" style={{ color: 'var(--purple)' }}>{summary.leaves}</div><div className="att-s-lbl">Leaves</div></div>
           <div className="att-summary-item"><div className="att-s-val" style={{ color: 'var(--primary)' }}>{fmtDuration(summary.totalHours)}</div><div className="att-s-lbl">Total Hours</div></div>
+          {paidBox && (
+            <div className="att-summary-item" title={paidBox.title}>
+              <div className="att-s-val" style={{ color: 'var(--success)' }}>{paidBox.value}</div>
+              <div className="att-s-lbl">{paidBox.label}</div>
+              {paidBox.note && <div className="att-s-lbl" style={{ fontSize: 10, opacity: 0.85 }}>{paidBox.note}</div>}
+            </div>
+          )}
         </div>
 
         {graceNotice && (
@@ -301,7 +340,7 @@ export function AttendanceContent({ employee = null, readOnly = false, initialMo
               </div>
             </div>
             <div className="card-body">
-              <div className="att-calendar">{calendarCells}</div>
+              <div className={`att-calendar${raniwala ? ' rw' : ''}`}>{calendarCells}</div>
             </div>
           </div>
 
@@ -309,6 +348,12 @@ export function AttendanceContent({ employee = null, readOnly = false, initialMo
           <div className="card">
             <div className="card-header">
               <h3>Day Timeline</h3>
+              {canEditDay && (
+                <button className="btn btn-primary btn-sm" onClick={() => onEditDay(selectedDate, selectedRec || null, selectedStatus)}
+                  title="Change this day's status (Present / Late / Half Day / Absent / Grace)">
+                  <i className="fas fa-pen" /> Edit Attendance
+                </button>
+              )}
               {canRequest && (
                 <button className="btn btn-outline btn-sm" onClick={openReqModal}>
                   <i className="fas fa-pen" /> Request Regularization
@@ -319,6 +364,9 @@ export function AttendanceContent({ employee = null, readOnly = false, initialMo
               {selectedDate && (
                 <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--primary)', marginBottom: 12 }}>
                   {selectedLabel}
+                  {raniwala && selectedRec?.status === 'Leave' && (
+                    <span className="rw-on-leave-pill" style={{ marginLeft: 8 }}>On Leave</span>
+                  )}
                 </div>
               )}
 

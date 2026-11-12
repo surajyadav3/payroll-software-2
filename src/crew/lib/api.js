@@ -38,6 +38,35 @@ function toApiError(error) {
 
 const functionFor = (path) => (path.startsWith('/pms') || path.startsWith('/departments') ? 'perf_api' : 'work_api');
 
+/** A named database function with the same error handling (Meeting Room: meeting_* RPCs). */
+export async function rpc(fn, args = {}) {
+    const { data, error } = await supabase.rpc(fn, args);
+    if (error) throw toApiError(error);
+    return data;
+}
+
+/** An edge function; a non-2xx answer becomes an ApiError with the function's own message. */
+export async function callFunction(name, body) {
+    const { data, error } = await supabase.functions.invoke(name, { body });
+    if (!error) return data;
+    let message = 'Something went wrong. Please try again.';
+    let code = 'SERVER_ERROR';
+    let status = error.context?.status ?? 500;
+    try {
+        const parsed = await error.context?.json();
+        message = parsed?.error || message;
+        code = parsed?.code || code;
+    }
+    catch {
+        if (/Failed to fetch|NetworkError/i.test(error.message ?? '')) {
+            message = 'Could not reach the server. Check your connection and try again.';
+            code = 'NETWORK';
+            status = 0;
+        }
+    }
+    throw new ApiError(status, code, message);
+}
+
 /**
  * api('/work/tasks', { query: { assignee: 'me', open: true } })
  * api(`/work/tasks/${id}/transition`, { method: 'POST', body: { to: 'done' } })

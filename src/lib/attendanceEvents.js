@@ -1,7 +1,8 @@
 import { useEffect, useRef } from 'react';
 
 // Something changed this person's attendance on the server: a manager/HR
-// decided their punch, regularize or leave request, HR moved a grace, or the
+// decided their punch, regularize or leave request, HR moved a grace or set
+// the day's status (Employee Calendar, attendance_marked_by_hr), or the
 // biometric machine sent a scan. Every one of those sends the employee an
 // app_notifications row; NotificationContext sees it arrive and calls
 // emitAttendanceChanged(), and open attendance screens reload at once.
@@ -15,6 +16,7 @@ export const ATTENDANCE_NOTICE_TYPES = [
   'l1_request_decided',
   'early_late_grace',
   'early_late_counted',
+  'attendance_marked_by_hr',
   'clock_in',
   'clock_out',
 ];

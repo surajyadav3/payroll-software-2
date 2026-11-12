@@ -1,4 +1,5 @@
 import { supabase } from '@/lib/supabase';
+import { salaryMapAsOf } from '@/lib/salaryAsOf';
 
 // Employee salary (monthly gross, CTC, actual gross, and the Gross Advance =
 // gross - actual gross, a generated column from 20261019_2) lives in
@@ -48,6 +49,61 @@ export async function withSalaries(tenant, res) {
   return { ...res, data: mergeSalaries(res.data, map) };
 }
 
+// `pending` / `applied_at` (20261112_2): a change saved for a later month.
+const REVISION_COLS = 'id, profile_id, gross, ctc, actual_gross, prev_gross, prev_ctc, prev_actual_gross, effective_from, source, note, changed_by, changed_at, pending, applied_at';
+
+/** One employee's salary changes, oldest first (payroll HR only, by RLS). */
+export async function fetchEmployeeSalaryRevisions(profileId) {
+  const { data, error } = await supabase.from('employee_salary_history')
+    .select(REVISION_COLS).eq('profile_id', profileId).order('changed_at').order('id');
+  return { data: data || [], error };
+}
+
+/**
+ * The Increment List's data: every salary change of the tenant and the
+ * people they belong to (working or not), in two requests.
+ */
+export async function fetchIncrementData(tenantId) {
+  const [rev, people] = await Promise.all([
+    fetchTenantSalaryRevisions(tenantId),
+    supabase.from('profiles')
+      .select('id, first_name, middle_name, last_name, employee_id, department, designation, division, outlet_id, join_date, status, role')
+      .eq('tenant_id', tenantId).neq('role', 'superadmin'),
+  ]);
+  return { data: { revisions: rev.data || [], people: people.data || [] }, error: rev.error || people.error };
+}
+
+/** Every salary change of the tenant (payroll HR only, by RLS), paged. */
+export async function fetchTenantSalaryRevisions(tenantId) {
+  const PAGE = 1000;
+  const rows = [];
+  for (let from = 0; ; from += PAGE) {
+    const { data, error } = await supabase.from('employee_salary_history')
+      .select(REVISION_COLS)
+      .eq('tenant_id', tenantId).order('changed_at').order('id').range(from, from + PAGE - 1);
+    if (error) return { data: null, error };
+    rows.push(...(data || []));
+    if (!data || data.length < PAGE) return { data: rows, error: null };
+  }
+}
+
+/**
+ * Like withSalaries, but with the salary in force for a payroll month
+ * (`onDate` = the month's last day, 'YYYY-MM-DD'): an increment saved today
+ * effective from the 1st of that month counts, one effective from a later
+ * month does not (lib/salaryAsOf). Without the history (a login that cannot
+ * read it) the current salary is used, as before.
+ */
+export async function withSalariesAsOf(tenant, res, onDate) {
+  if (!tenant?.salary_private || res?.error || !res?.data?.length) return res;
+  const [{ data: map }, { data: history }] = await Promise.all([
+    fetchSalaryMap(tenant.id, res.data.length > 200 ? null : res.data.map((r) => r.id)),
+    fetchTenantSalaryRevisions(tenant.id),
+  ]);
+  const monthMap = history?.length ? salaryMapAsOf(map, history, onDate) : map;
+  return { ...res, data: mergeSalaries(res.data, monthMap) };
+}
+
 /**
  * Set an employee's salary. `null`/`undefined` keeps what is there; 0 clears
  * CTC / actual gross. Only HR may call this (checked in the DB).
@@ -82,7 +138,7 @@ export async function fetchMySalary(profileId) {
 export async function fetchSalaryHistory(tenantId, profileId) {
   const [rev, runs, slips, advs] = await Promise.all([
     supabase.from('employee_salary_history')
-      .select('id, gross, ctc, actual_gross, gross_advance, prev_gross, prev_ctc, prev_actual_gross, effective_from, source, note, changed_at, changer:profiles!employee_salary_history_changed_by_fkey(first_name, last_name)')
+      .select('id, gross, ctc, actual_gross, gross_advance, prev_gross, prev_ctc, prev_actual_gross, effective_from, source, note, changed_at, pending, changer:profiles!employee_salary_history_changed_by_fkey(first_name, last_name)')
       .eq('profile_id', profileId).order('changed_at', { ascending: false }),
     supabase.from('payroll_part_runs').select('year, month, part, from_date, to_date, pf_rule, lines').eq('tenant_id', tenantId)
       .order('year', { ascending: false }).order('month', { ascending: false }).order('part'),

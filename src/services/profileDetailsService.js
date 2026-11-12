@@ -40,6 +40,20 @@ export async function upsertProfileDetails(tenantId, profileId, payload) {
   return { data, error };
 }
 
+/**
+ * HR filling an employee's existing profile_details row (Master Report
+ * import). RLS lets HR update another employee's row but not create one —
+ * the employee's own My Profile creates it. Returns { updated: bool }.
+ */
+export async function updateProfileDetailsAsHr(profileId, payload) {
+  const { data, error } = await supabase
+    .from('profile_details')
+    .update(payload)
+    .eq('profile_id', profileId)
+    .select('profile_id');
+  return { updated: !!data?.length, error };
+}
+
 /** Minimal profile lookup — used to show a reporting manager's name on the Welcome page. */
 export async function getProfileName(profileId) {
   if (!profileId) return { data: null, error: null };

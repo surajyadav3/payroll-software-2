@@ -768,6 +768,11 @@ export const STAFF_ROLES = ['employee', 'admin', 'manager', 'hod', 'management']
 // — opt-in per tenant by name so other tenants' exports are never affected.
 export const isRaniwalaTenant = (tenant) => /raniwala/i.test(tenant?.company_name || '');
 
+// Raniwala's HR / HR Support / HR Team logins (role admin, no EMP code —
+// hr@, support@, crewcoresupport@) are company accounts, not staff: they get
+// no salary, no payroll run line and no salary-sheet row (user, 31 Oct 2026).
+export const isRaniwalaHrLogin = (emp) => emp?.role === 'admin' && !String(emp?.employee_id || '').trim();
+
 // An HR login without payroll (profiles.hr_support, migration
 // 20261012_1_hr_support_account): the HR portal minus Payroll. RLS also
 // hides every payroll table from it.

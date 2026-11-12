@@ -31,8 +31,12 @@ export function AuthProvider({ children }) {
       if (current?.user?.id !== userId) return null;
 
       if (data) {
-        setProfile(data);
-        setTenant(data.tenants);
+        // The hourly login refresh reads the same profile again: keep the
+        // same objects when nothing changed, so pages that load on `tenant` /
+        // `profile` do not reload (Run Payroll used to lose HR's typed days).
+        const same = (a, b) => a === b || (!!a && !!b && JSON.stringify(a) === JSON.stringify(b));
+        setProfile((prev) => (same(prev, data) ? prev : data));
+        setTenant((prev) => (same(prev, data.tenants) ? prev : data.tenants));
       } else {
         setProfile(null);
         setTenant(null);

@@ -25,6 +25,8 @@ const LINKS = {
   tasks:                   { admin: '/work', manager: '/work', employee: '/work', param: 'task' },
   // A mention or a direct message: related_id is the conversation.
   messages:                { admin: '/work/chat', manager: '/work/chat', employee: '/work/chat', param: 'c' },
+  // Meeting Room (20261105_1): invite / started / notes — related_id is the meeting.
+  meetings:                { admin: '/meeting-room', manager: '/meeting-room', employee: '/meeting-room', param: 'id' },
   recruitment:             { admin: '/recruitment-pipeline', manager: '/recruitment-pipeline', param: 'candidate' },
   // A request an L1 filed was decided (20261024_2): related_id is the employee.
   l1_requests:             { admin: '/l1-employees', manager: '/l1-employees', employee: '/l1-employees', param: 'id' },

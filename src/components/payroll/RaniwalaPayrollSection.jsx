@@ -1,18 +1,25 @@
-import { useState } from 'react';
+import { useState, useEffect, useRef } from 'react';
+import { Link } from 'react-router-dom';
 import Modal from '@/components/Modal';
 import { showToast } from '@/components/Toast';
 import { useOutletView } from '@/context/OutletViewContext';
 import { fmt, getInitials, getAvatarColor, monthLabel, todayStr, scopedToOutlet, fullName } from '@/lib/helpers';
 import {
-  RANIWALA_RULES, RANIWALA_LABELS, calcRaniwalaPay, probationEndDate, advanceEligibility,
-  raniwalaSlipDetails, parseBreakdown, fmtYmd, monthEndDate,
+  RANIWALA_RULES, RANIWALA_LABELS, calcRaniwalaPay, raniwalaPfMandatory, raniwalaEsicMandatory, probationEndDate, advanceEligibility,
+  advanceMonthKey, advanceSkipped, advanceLastMonth,
+  raniwalaSlipDetails, parseBreakdown, fmtYmd, monthEndDate, isRaniwalaFactoryOutlet, factoryOtSeparate,
 } from '@/lib/raniwalaPayroll';
 import { savePayrollSettings } from '@/services/payrollSettingsService';
 import { createSalaryAddition, deleteSalaryAddition } from '@/services/salaryAdditionsService';
-import { createAdvance, updateAdvance } from '@/services/advanceService';
+import { createAdvance, updateAdvance, setAdvanceSkipMonths } from '@/services/advanceService';
 import RaniwalaStructureGuide from './RaniwalaStructureGuide';
 import RaniwalaPartRun from './RaniwalaPartRun';
+import RaniwalaRetentionPanel, { RetentionPicker } from './RaniwalaRetentionPanel';
 import { buildSalaryWorkbook, downloadWorkbook } from '@/lib/salarySheetExport';
+import {
+  TOTAL_EARNINGS_COL, ADJUSTMENT_COL, CTC_COL, EARNED_CTC_COL, EARNED_GROSS_COL,
+  SHEET_FORMULAS, OT_SHEET_FORMULAS,
+} from '@/lib/raniwalaSheetFormulas';
 
 const muted = { color: 'var(--text-muted)' };
 const small = { fontSize: 11, ...muted };
@@ -63,18 +70,11 @@ const slipView = (slip) => ({
 /** The month's cost to the company: everything earned plus the employer's PF and ESIC. */
 const ctcOf = (v) => (v.totalEarnings || 0) + (v.d.pfEmployer || 0) + (v.d.esicEmployer || 0);
 
-// Salary sheet column names, in the payslip's wording. The actual-gross
-// deduction is "Adj", as on the payslip (HR, 24 Oct 2026).
-const TOTAL_EARNINGS_COL = RANIWALA_LABELS.totalEarnings.toUpperCase();
-const ADJUSTMENT_COL = 'ADJ (GROSS - ACTUAL GROSS)';
-
-const CTC_COL = 'CTC';
-const EARNED_CTC_COL = 'EARNED CTC (THIS MONTH)';
-const EARNED_GROSS_COL = 'EARNED GROSS (THIS MONTH)';
+// Salary sheet column names and formulas: lib/raniwalaSheetFormulas.
 
 // HR, 29 Oct 2026: the All Outlets sheet leaves the Factory out (it has its
 // own sheet) and lists HDFC Bank accounts first, then the other banks.
-const isFactoryOutlet = (outlet) => /factory/i.test(outlet || '');
+const isFactoryOutlet = isRaniwalaFactoryOutlet;
 const isHdfc = ({ bankName, ifsc }) => /hdfc/i.test(bankName || '') || /^HDFC/i.test(ifsc || '');
 
 const arrearRemark = (d) => (d.arrears || []).map((a) => (a.remark ? `${a.name}: ${a.remark}` : a.name)).join('; ');
@@ -90,11 +90,48 @@ const partColumns = (d) => Object.fromEntries((d.parts || []).flatMap((p) => [
 ]));
 
 /**
- * HR's salary sheet, one line per employee: payroll figures only. `ctc` is
- * the employee's filled CTC (employee_salaries.ctc), `bank` the account the
- * slip was paid to (breakdown.raniwala, else the employee record).
+ * The bank account for the salary sheet: the one on the employee record NOW
+ * (user, 31 Oct 2026: an account the employee updates shows on the sheet),
+ * taken as a set (name, a/c, IFSC) so a new account never gets the old IFSC.
+ * Only when the record has no account is the one frozen on the slip used.
  */
-const registerRow = (v, { division, department, outlet, ctc, bank }) => ({
+const sheetBank = (v, emp) => {
+  const fromEmp = (emp?.bank_acc || '').trim();
+  const src = fromEmp
+    ? { bankName: emp.bank_name, bankAcc: emp.bank_acc, ifsc: emp.ifsc_code }
+    : { bankName: v.d.bankName, bankAcc: v.d.bankAcc, ifsc: v.d.ifsc };
+  return { bankName: (src.bankName || '').trim(), bankAcc: (src.bankAcc || '').trim(), ifsc: (src.ifsc || '').trim() };
+};
+
+/**
+ * Employees whose salary for the month (as now on record, effective-dated)
+ * differs from what their processed payslip was worked out on — HR changed
+ * it after processing. Not for a two-run month (its parts carry the gross).
+ */
+const staleSalaries = (views, empById) => views.flatMap((v) => {
+  const emp = empById[v.profileId];
+  if (!emp || !v.slip) return [];
+  const gross = Number(emp.ctc) || 0;
+  const slipGross = Number(v.d.grossSalary) || 0;
+  // The slip records an actual gross only when it is below the gross.
+  const actual = Number(emp.actual_gross) > 0 && Number(emp.actual_gross) < gross ? Number(emp.actual_gross) : 0;
+  const slipActual = Number(v.d.actualGross) || 0;
+  if (Math.round(gross) === Math.round(slipGross) && Math.round(actual) === Math.round(slipActual)) return [];
+  return [{ id: v.profileId, name: v.name, code: v.d.empCode, slipGross, gross, slipActual, actual }];
+});
+
+/**
+ * HR's salary sheet, one line per employee: payroll figures only. `ctc` is
+ * the employee's filled CTC for the month (employee_salaries, effective-
+ * dated), `bank` the account on the employee record now (sheetBank).
+ */
+const registerRow = (v, ctx) => {
+  const row = registerLine(v, ctx);
+  // Factory (from Oct 2026): overtime is on the OT sheet — no OT column here.
+  if (ctx.noOt) delete row.OVERTIME;
+  return row;
+};
+const registerLine = (v, { division, department, outlet, ctc, bank }) => ({
   'EMP CODE': v.d.empCode || '',
   'EMPLOYEE NAME': v.name,
   'DIVISION': division || '',
@@ -157,10 +194,10 @@ const SHEET_NOTES = [
   ['DIVISION', 'Division from the employee record.'],
   ['DEPARTMENT', 'Department from the employee record.'],
   ['OUTLET', 'Outlet the employee works at.'],
-  ['BANK NAME', 'Bank the salary is paid into.'],
-  ['BANK ACCOUNT NO', 'Bank account number the salary is paid into.'],
-  [CTC_COL, 'The employee\'s monthly CTC as filled on the employee record. Blank = no CTC filled.'],
-  ['GROSS SALARY', `Monthly gross salary (salary structure). Basic/HRA, PF and ESIC are worked out on this. Gross below ₹${R.splitThreshold.toLocaleString('en-IN')} splits ${R.belowSplit.basic}% Basic / ${R.belowSplit.hra}% HRA; ₹${R.splitThreshold.toLocaleString('en-IN')} or more splits ${R.atOrAboveSplit.basic}/${R.atOrAboveSplit.hra}.`],
+  ['BANK NAME', 'Bank the salary is paid into, as on the employee record now (an account the employee updated shows here).'],
+  ['BANK ACCOUNT NO', 'Bank account number the salary is paid into, as on the employee record now.'],
+  [CTC_COL, 'The employee\'s monthly CTC in force for this month (an increment effective from this month or earlier counts). Blank = no CTC filled.'],
+  ['GROSS SALARY', `Monthly gross salary in force for this month (an increment effective from this month or earlier counts). Basic/HRA, PF and ESIC are worked out on this. Gross below ₹${R.splitThreshold.toLocaleString('en-IN')} splits ${R.belowSplit.basic}% Basic / ${R.belowSplit.hra}% HRA; ₹${R.splitThreshold.toLocaleString('en-IN')} or more splits ${R.atOrAboveSplit.basic}/${R.atOrAboveSplit.hra}.`],
   ['ACTUAL GROSS', `Only for staff paid a lower fixed amount than the gross. Blank = paid on the gross. The difference for the days paid is the ${ADJUSTMENT_COL} deduction.`],
   ['BASIC (FULL MONTH)', 'Basic for a full month from the gross salary.'],
   ['HRA (FULL MONTH)', 'HRA for a full month from the gross salary.'],
@@ -177,7 +214,7 @@ const SHEET_NOTES = [
   ['ARREAR REMARK', 'What each arrear / incentive entry is for.'],
   [TOTAL_EARNINGS_COL, 'Basic + HRA + overtime + arrear / incentive.'],
   ['PF EMPLOYEE', `${R.pfEmployeeRate}% of the Basic earned, with Basic above ₹${R.pfBasicCeiling.toLocaleString('en-IN')} ignored (₹15,000 under the old rule before 17 Sep 2026). 0 when PF does not apply.`],
-  ['ESIC EMPLOYEE', `${R.esicEmployeeRate}% of the Basic earned, only when the full-month Basic is below ₹${R.esicBasicLimit.toLocaleString('en-IN')}.`],
+  ['ESIC EMPLOYEE', `${R.esicEmployeeRate}% of the Basic earned, only when the full-month Basic is below ₹${R.esicBasicLimit.toLocaleString('en-IN')} and HR has not switched ESIC off for the employee.`],
   ['ADVANCE DEDUCTED', 'This month\'s instalment of the salary advance (loan).'],
   ['TDS', 'Income tax deducted at source, as set by HR.'],
   ['LATE DEDUCTION', 'Pay for the late deduction days: gross (actual gross where set) ÷ month days × late deduction days. Basic / HRA / PF are on the days before this cut.'],
@@ -190,28 +227,6 @@ const SHEET_NOTES = [
   ['ADVANCE OPENING', 'Advance (loan) balance before this month\'s deduction.'],
   ['ADVANCE BALANCE', 'Advance (loan) balance still to recover after this month.'],
 ];
-
-function RetentionPicker({ value, disabled, onPick }) {
-  return (
-    <div style={{ display: 'inline-flex', border: '1px solid var(--border)', borderRadius: 6, overflow: 'hidden' }}>
-      {RANIWALA_RULES.retentionOptions.map((p) => {
-        const on = value === p;
-        return (
-          <button
-            key={p} type="button" disabled={disabled} onClick={() => onPick(p)}
-            style={{
-              padding: '4px 10px', fontSize: 12, border: 'none', cursor: disabled ? 'not-allowed' : 'pointer',
-              background: on ? 'var(--primary)' : 'transparent', color: on ? '#fff' : 'var(--text)',
-              fontWeight: on ? 700 : 400, opacity: disabled && !on ? 0.5 : 1,
-            }}
-          >
-            {p ? `${p}%` : 'None'}
-          </button>
-        );
-      })}
-    </div>
-  );
-}
 
 /** What the retention choice means for this employee this month, in words. */
 function retentionNote(retention) {
@@ -233,48 +248,77 @@ function Section({ title, hint, children }) {
 
 export function EmployeePayrollModal({ row, tenant, profile, month, year, additions, advances, onClose, onSettingsSaved, onAdditionsChanged, onAdvancesChanged }) {
   const { emp, settings, inputs } = row;
-  const [form, setForm] = useState({
+  const [form, setForm] = useState(() => ({
     father_name: settings?.father_name || '',
     probation_end_date: settings?.probation_end_date || '',
     retention_percent: Number(settings?.retention_percent) || 0,
     tds_monthly: Number(settings?.tds_monthly) || 0,
     pf_applicable: settings?.pf_applicable !== false,
-  });
-  const [saving, setSaving] = useState(false);
+    esic_applicable: settings?.esic_applicable !== false,
+  }));
+  // Every change is saved by itself: 'saved' | 'saving' | 'blocked' | 'error'.
+  const savedForm = useRef(JSON.stringify(form));
+  const [status, setStatus] = useState('saved');
+  const [closing, setClosing] = useState(false);
   const [arrear, setArrear] = useState({ item: 'Arrear', other: '', category: 'earning', amount: '', remark: '' });
   const [newAdvance, setNewAdvance] = useState({ amount: '', emi: '', remarks: '' });
   const [emiEdits, setEmiEdits] = useState({});
+  const [skipSaving, setSkipSaving] = useState(null);
 
   const probationEnd = probationEndDate(emp, form);
   const pay = calcRaniwalaPay({ ...inputs, settings: form, probationEnd });
+  const pfMandatory = raniwalaPfMandatory(inputs.gross, year, month);
+  // ESIC follows the Basic alone: below the limit it is always on.
+  const esicMandatory = raniwalaEsicMandatory(inputs.gross);
   const eligibility = advanceEligibility(emp.join_date, todayStr());
   const probationOver = !!probationEnd && probationEnd <= monthEndDate(year, month);
   const monthText = monthLabel(month, year);
 
-  const saveDetails = async () => {
-    if (form.retention_percent > 0 && !probationEnd) {
-      return showToast('Set the probation completion date — retention is only taken during probation', 'error');
+  const blocked = form.retention_percent > 0 && !probationEnd;
+
+  // Saves the details form; true when it is saved (or nothing to save).
+  const persist = async (f) => {
+    const json = JSON.stringify(f);
+    if (json === savedForm.current) return true;
+    setStatus('saving');
+    // The rate goes out only once HR picked one here (None included), so
+    // saving a name or TDS does not count as deciding retention.
+    const { _picked, ...patch } = f;
+    if (!_picked) delete patch.retention_percent;
+    const { data, error } = await savePayrollSettings(tenant.id, emp.id, patch);
+    if (error) {
+      setStatus('error');
+      showToast('Could not save: ' + error.message, 'error');
+      return false;
     }
-    setSaving(true);
-    const { data, error } = await savePayrollSettings(tenant.id, emp.id, form);
-    setSaving(false);
-    if (error) return showToast('Could not save: ' + error.message, 'error');
+    savedForm.current = json;
+    setStatus('saved');
     onSettingsSaved(data);
-    showToast('Payroll details saved', 'success');
-    onClose();
+    return true;
   };
 
+  useEffect(() => {
+    if (JSON.stringify(form) === savedForm.current) return undefined;
+    if (blocked) { setStatus('blocked'); return undefined; }
+    setStatus('saving');
+    const t = setTimeout(() => { persist(form); }, 700);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [form, blocked]);
+
+  // Each returns true when done (or nothing to do), so closing can go on.
   const addArrear = async () => {
     const name = arrear.item === 'Other' ? arrear.other.trim() : arrear.item;
-    if (!name) return showToast('Name the item', 'error');
-    if (!(Number(arrear.amount) > 0)) return showToast('Enter the amount', 'error');
+    if (!name) { showToast('Name the item', 'error'); return false; }
+    if (!(Number(arrear.amount) > 0)) { showToast('Enter the amount', 'error'); return false; }
     const { error } = await createSalaryAddition(tenant.id, profile.id, {
       profile_id: emp.id, component_name: name, category: arrear.category, amount: arrear.amount,
       is_recurring: false, effective_month: month + 1, effective_year: year, reason: arrear.remark.trim(),
     });
-    if (error) return showToast('Could not add: ' + error.message, 'error');
+    if (error) { showToast('Could not add: ' + error.message, 'error'); return false; }
     setArrear({ item: 'Arrear', other: '', category: 'earning', amount: '', remark: '' });
     onAdditionsChanged();
+    return true;
   };
 
   const removeArrear = async (id) => {
@@ -285,32 +329,83 @@ export function EmployeePayrollModal({ row, tenant, profile, month, year, additi
 
   const giveAdvance = async () => {
     const amount = Number(newAdvance.amount), emi = Number(newAdvance.emi);
-    if (!(amount > 0)) return showToast('Enter the advance amount', 'error');
-    if (!(emi > 0) || emi > amount) return showToast('The monthly deduction must be between ₹1 and the advance amount', 'error');
+    if (!(amount > 0)) { showToast('Enter the advance amount', 'error'); return false; }
+    if (!(emi > 0) || emi > amount) { showToast('The monthly deduction must be between ₹1 and the advance amount', 'error'); return false; }
     const { error } = await createAdvance({ tenantId: tenant.id, profile_id: emp.id, type: 'Salary Advance', amount, emi, remarks: newAdvance.remarks });
-    if (error) return showToast(error.message, 'error');
+    if (error) { showToast(error.message, 'error'); return false; }
     setNewAdvance({ amount: '', emi: '', remarks: '' });
     showToast('Advance recorded', 'success');
     onAdvancesChanged();
+    return true;
   };
 
+  const emiChanged = (adv) => emiEdits[adv.id] !== undefined && emiEdits[adv.id] !== '' && Number(emiEdits[adv.id]) !== Number(adv.emi);
   const changeEmi = async (adv) => {
+    if (!emiChanged(adv)) return true;
     const emi = Number(emiEdits[adv.id]);
-    if (!(emi > 0) || emi > adv.amount) return showToast('The monthly deduction must be between ₹1 and the advance amount', 'error');
+    if (!(emi > 0) || emi > adv.amount) { showToast('The monthly deduction must be between ₹1 and the advance amount', 'error'); return false; }
     const { error } = await updateAdvance(adv.id, { ...adv, emi });
-    if (error) return showToast(error.message, 'error');
+    if (error) { showToast(error.message, 'error'); return false; }
+    setEmiEdits((prev) => { const rest = { ...prev }; delete rest[adv.id]; return rest; });
     showToast('Monthly deduction updated', 'success');
     onAdvancesChanged();
+    return true;
+  };
+
+  // Skip (or take again) this month's instalment. A skipped month takes
+  // nothing and the balance is recovered from the next month on, so the last
+  // instalment moves one month later. Saved at once.
+  const toggleSkip = async (adv) => {
+    const key = advanceMonthKey(year, month);
+    const current = adv.skip_months || [];
+    const skip = !current.includes(key);
+    setSkipSaving(adv.id);
+    const { error } = await setAdvanceSkipMonths(adv.id, skip ? [...current, key] : current.filter((k) => k !== key));
+    setSkipSaving(null);
+    if (error) { showToast(error.message, 'error'); return; }
+    showToast(skip
+      ? `${monthText} instalment skipped — it is deducted one month later`
+      : `${monthText} instalment will be deducted`, 'success');
+    onAdvancesChanged();
+  };
+
+  const lastMonthText = (adv) => {
+    const last = advanceLastMonth(adv, year, month);
+    return last ? monthLabel(last.month, last.year) : '—';
+  };
+
+  // Closing keeps everything typed: the details, an arrear or advance filled
+  // in but not added yet, a changed monthly deduction. Anything that cannot
+  // be saved keeps the pop-up open with the reason.
+  const close = async () => {
+    if (closing) return;
+    if (blocked) {
+      return showToast('Set the probation completion date for the retention, or pick no retention, before closing', 'error');
+    }
+    setClosing(true);
+    let ok = await persist(form);
+    if (ok && (Number(arrear.amount) > 0 || (arrear.item === 'Other' && arrear.other.trim()))) ok = await addArrear();
+    for (const adv of advances) if (ok) ok = await changeEmi(adv);
+    if (ok && (Number(newAdvance.amount) > 0 || Number(newAdvance.emi) > 0)) {
+      ok = eligibility.eligible ? await giveAdvance() : true;
+    }
+    setClosing(false);
+    if (ok) onClose();
   };
 
   return (
     <Modal
-      show onClose={onClose} width="760px"
+      show onClose={close} width="760px"
       title={`Payroll details — ${fullName(emp)}${emp.employee_id ? ` (${emp.employee_id})` : ''}`}
       footer={<>
-        <button className="btn btn-outline" onClick={onClose}>Close</button>
-        <button className="btn btn-primary" onClick={saveDetails} disabled={saving}>
-          <i className="fas fa-check" /> {saving ? 'Saving…' : 'Save details'}
+        <span style={{ marginRight: 'auto', fontSize: 12, color: status === 'error' || status === 'blocked' ? 'var(--danger)' : 'var(--text-muted)' }}>
+          {status === 'saving' && <><i className="fas fa-spinner fa-spin" /> Saving…</>}
+          {status === 'saved' && <><i className="fas fa-check" /> Saved automatically</>}
+          {status === 'blocked' && 'Set the probation completion date to save the retention'}
+          {status === 'error' && 'Not saved — check the details'}
+        </span>
+        <button className="btn btn-primary" onClick={close} disabled={closing}>
+          <i className="fas fa-save" /> {closing ? 'Saving…' : 'Save'}
         </button>
       </>}
     >
@@ -331,13 +426,13 @@ export function EmployeePayrollModal({ row, tenant, profile, month, year, additi
               {form.probation_end_date
                 ? (probationOver ? `Probation is complete for ${monthText}.` : `On probation through ${monthText}.`)
                 : probationEnd
-                  ? `Blank uses joining date + ${emp.probation_months} months: ${fmtYmd(probationEnd)}.`
+                  ? `Blank uses joining date + ${Number(emp.probation_months) > 0 ? emp.probation_months : RANIWALA_RULES.probationMonths} months: ${fmtYmd(probationEnd)}. A later date extends probation (and retention).`
                   : 'Blank means the employee is not on probation.'}
             </div>
           </div>
           <div className="form-group">
             <label className="form-label">Retention</label>
-            <div><RetentionPicker value={form.retention_percent} onPick={(p) => setForm({ ...form, retention_percent: p })} /></div>
+            <div><RetentionPicker value={form.retention_percent} onPick={(p) => setForm({ ...form, retention_percent: p, _picked: (form._picked || 0) + 1 })} /></div>
             <div className="form-hint">
               {pay.retention.state === 'active' && `${pay.retention.percent}% of ${fmt(pay.earnedGross)} = ${fmt(pay.retention.amount)} held back for ${monthText}.`}
               {pay.retention.state === 'closed' && `Nothing is held back for ${monthText}: probation completed on ${fmtYmd(probationEnd)}.`}
@@ -348,17 +443,31 @@ export function EmployeePayrollModal({ row, tenant, profile, month, year, additi
         </div>
       </Section>
 
-      <Section title="PF, ESIC and TDS" hint="PF follows the salary rules; untick only for an employee it does not apply to. ESIC is automatic from the Basic — no switch.">
+      <Section title="PF, ESIC and TDS" hint="PF and ESIC follow the salary rules. From October 2026 PF is compulsory for a Basic of ₹25,000 or less; above that, untick PF only for an employee it does not apply to. ESIC is always on for a Basic below ₹21,000.">
         <div className="form-row">
           <div className="form-group">
             <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
-              <input type="checkbox" checked={form.pf_applicable} onChange={(e) => setForm({ ...form, pf_applicable: e.target.checked })} />
+              <input
+                type="checkbox"
+                checked={pfMandatory || form.pf_applicable}
+                disabled={pfMandatory}
+                onChange={(e) => setForm({ ...form, pf_applicable: e.target.checked })}
+              />
               <span>PF applies</span>
             </label>
+            {pfMandatory && (
+              <div className="form-hint" style={{ fontWeight: 600 }}>
+                PF is compulsory: full-month Basic {fmt(pay.structure.basic)} is not above {fmt(RANIWALA_RULES.pfBasicCeiling)} (rule from October 2026).
+              </div>
+            )}
+            <label style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 12 }}>
+              <input type="checkbox" checked={esicMandatory} disabled readOnly />
+              <span>ESIC applies</span>
+            </label>
             <div className="form-hint">
-              {pay.esic.applicable
-                ? `ESIC (automatic): full-month Basic ${fmt(pay.structure.basic)} is below ${fmt(RANIWALA_RULES.esicBasicLimit)}, so ${RANIWALA_RULES.esicEmployeeRate}% / ${RANIWALA_RULES.esicEmployerRate}% of the Basic earned.`
-                : `No ESIC (automatic): full-month Basic ${fmt(pay.structure.basic)} is not below ${fmt(RANIWALA_RULES.esicBasicLimit)}.`}
+              {esicMandatory
+                ? <strong>ESIC is always on: full-month Basic {fmt(pay.structure.basic)} is below {fmt(RANIWALA_RULES.esicBasicLimit)}, so {RANIWALA_RULES.esicEmployeeRate}% / {RANIWALA_RULES.esicEmployerRate}% of the Basic earned.</strong>
+                : `No ESIC: full-month Basic ${fmt(pay.structure.basic)} is not below ${fmt(RANIWALA_RULES.esicBasicLimit)}.`}
             </div>
           </div>
           <div className="form-group">
@@ -370,7 +479,7 @@ export function EmployeePayrollModal({ row, tenant, profile, month, year, additi
         </div>
       </Section>
 
-      <Section title={`Arrear / incentive for ${monthText}`} hint="Any due, last month's deduction or incentive. It is paid or deducted in this month's payroll only; the remark is for HR only and is not printed on the payslip.">
+      <Section title={`Arrear / incentive for ${monthText}`} hint="Any due, last month's deduction or incentive. It is paid or deducted in this month's payroll only; the remark is for HR only and is not printed on the payslip. One filled in here is added when you press Save.">
         {additions.length > 0 && (
           <div style={{ marginBottom: 10 }}>
             {additions.map((a) => (
@@ -426,21 +535,38 @@ export function EmployeePayrollModal({ row, tenant, profile, month, year, additi
         </div>
       </Section>
 
-      <Section title="Advance" hint="An employee can get an advance after completing one year. The monthly deduction comes off every salary until the balance is 0.">
-        {advances.map((a) => (
-          <div key={a.id} className="payslip-row" style={{ alignItems: 'center' }}>
-            <span>
-              {a.type} of <strong>{fmt(a.amount)}</strong> · balance <strong>{fmt(a.balance)}</strong>
-              {a.remarks ? <span style={small}> · {a.remarks}</span> : null}
-            </span>
-            <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <span style={small}>per month ₹</span>
-              <input className="form-input" type="number" min="1" max={a.amount} style={{ width: 90, padding: '5px 8px', fontSize: 12 }}
-                value={emiEdits[a.id] ?? a.emi} onChange={(e) => setEmiEdits({ ...emiEdits, [a.id]: e.target.value })} />
-              <button className="btn btn-outline btn-sm" disabled={emiEdits[a.id] === undefined || Number(emiEdits[a.id]) === Number(a.emi)} onClick={() => changeEmi(a)}>Update</button>
-            </span>
-          </div>
-        ))}
+      <Section title="Advance" hint="An employee can get an advance after completing one year. The monthly deduction comes off every salary until the balance is 0. Skip a month and that month's instalment is taken the month after — the last instalment moves one month later.">
+        {advances.map((a) => {
+          const skipped = advanceSkipped(a, year, month);
+          const otherSkips = (a.skip_months || []).filter((k) => k !== advanceMonthKey(year, month));
+          return (
+            <div key={a.id} style={{ borderBottom: '1px solid var(--border)', padding: '6px 0' }}>
+              <div className="payslip-row" style={{ alignItems: 'center', borderBottom: 'none' }}>
+                <span>
+                  {a.type} of <strong>{fmt(a.amount)}</strong> · balance <strong>{fmt(a.balance)}</strong>
+                  {a.remarks ? <span style={small}> · {a.remarks}</span> : null}
+                </span>
+                <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <span style={small}>per month ₹</span>
+                  <input className="form-input" type="number" min="1" max={a.amount} style={{ width: 90, padding: '5px 8px', fontSize: 12 }}
+                    value={emiEdits[a.id] ?? a.emi} onChange={(e) => setEmiEdits({ ...emiEdits, [a.id]: e.target.value })}
+                    onBlur={() => changeEmi(a)} title="Saved when you leave the box" />
+                </span>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap', fontSize: 12 }}>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer', color: skipped ? 'var(--warning)' : undefined, fontWeight: skipped ? 600 : 400 }}>
+                  <input type="checkbox" checked={skipped} disabled={skipSaving === a.id} onChange={() => toggleSkip(a)} />
+                  Skip {monthText} instalment
+                </label>
+                <span style={small}>
+                  Last instalment: <strong>{lastMonthText(a)}</strong>
+                  {skipped ? ` (one month later — ${monthText} skipped)` : ''}
+                  {otherSkips.length ? ` · also skipped: ${otherSkips.map((k) => { const [y, m] = k.split('-').map(Number); return monthLabel(m - 1, y); }).join(', ')}` : ''}
+                </span>
+              </div>
+            </div>
+          );
+        })}
         {eligibility.eligible ? (
           <>
             <div style={{ ...small, margin: '6px 0 10px' }}>Completed one year on {fmtYmd(eligibility.eligibleOn)} — eligible for an advance.</div>
@@ -488,6 +614,9 @@ export function EmployeePayrollModal({ row, tenant, profile, month, year, additi
             {pay.advanceDeduction > 0 && (
               <div className="payslip-row"><span>Advance <span style={small}>· balance after {fmt(pay.advanceBalance)}</span></span><span>-{fmt(pay.advanceDeduction)}</span></div>
             )}
+            {pay.advanceSkipped && pay.advanceDeduction === 0 && (
+              <div className="payslip-row"><span>Advance <span style={small}>· skipped this month, balance {fmt(pay.advanceBalance)}</span></span><span>—</span></div>
+            )}
             <div className="payslip-row" style={{ fontWeight: 600, borderTop: '1px solid var(--border)' }}><span>Total deductions</span><span>-{fmt(pay.totalDeductions + pay.advanceDeduction)}</span></div>
           </div>
         </div>
@@ -519,6 +648,7 @@ export function EmployeePayrollModal({ row, tenant, profile, month, year, additi
 export default function RaniwalaPayrollSection({
   tenant, profile, month, year, monthDays, daysSoFar, rows, processed, processing, isManager,
   additions, advances, workDayOverrides, setWorkDayOverrides,
+  autoPaidDays = {}, hrPaidDays = {}, onResetPaidDays, inputsStatus = 'idle', unsavedIds = [], onSaveInputs,
   lateDays = {}, lateCounts = {}, onLateDaysChange,
   onSettingsSaved, onAdditionsChanged, onAdvancesChanged,
   onProcess, onRevert, onExportGL, onExportBank, onViewSlip,
@@ -538,6 +668,13 @@ export default function RaniwalaPayrollSection({
   const held = processed && !processed.released_at;
 
   const rowById = Object.fromEntries(rows.map((r) => [r.emp.id, r]));
+  const unsaved = new Set(unsavedIds);
+  const saveBtn = (id, field) => (unsaved.has(`${id}:${field}`) ? (
+    <button type="button" className="btn btn-primary btn-sm" style={{ marginTop: 4, padding: '2px 8px', fontSize: 11 }}
+      disabled={inputsStatus === 'saving'} onClick={onSaveInputs} title="Save what is typed">
+      <i className="fas fa-save" /> Save
+    </button>
+  ) : null);
   const views = processed
     ? scopedToOutlet(processed.payslips || [], outletProfileIds).map(slipView)
     : rows.map(draftView);
@@ -555,6 +692,10 @@ export default function RaniwalaPayrollSection({
   const negative = processed ? [] : rows.filter((r) => r.pay.netPay < 0);
   const running = !processed && daysSoFar;
   const asOf = new Date().toLocaleDateString('en-IN', { day: 'numeric', month: 'short' });
+  // Salary changed (e.g. an increment effective from this month) after the
+  // month was processed: the slips still hold the old pay.
+  const empByIdAll = Object.fromEntries([...employees, ...rows.map((r) => r.emp)].map((e) => [e.id, e]));
+  const stale = processed && !split ? staleSalaries(views, empByIdAll) : [];
 
   const pickRetention = async (row, percent) => {
     if (percent > 0 && !row.pay.retention.probationEnd) {
@@ -575,19 +716,16 @@ export default function RaniwalaPayrollSection({
     if (!sheetViews.length) return showToast(onlyLeft ? 'No inactive employees to export' : 'No employees to export', 'warning');
     try {
       const outletName = Object.fromEntries((outlets || []).map((o) => [o.id, o.name]));
-      const empById = Object.fromEntries([...employees, ...rows.map((r) => r.emp)].map((e) => [e.id, e]));
+      const empById = empByIdAll;
       const byOutlet = new Map();
       const lines = sheetViews
         .map((v) => {
           const emp = empById[v.profileId];
           const outlet = outletName[emp?.outlet_id] || 'No outlet';
-          const bank = {
-            bankName: (v.d.bankName || emp?.bank_name || '').trim(),
-            bankAcc: (v.d.bankAcc || emp?.bank_acc || '').trim(),
-            ifsc: (v.d.ifsc || emp?.ifsc_code || '').trim(),
-          };
+          const bank = sheetBank(v, emp);
           const record = registerRow(v, {
             division: emp?.division, department: v.dept || emp?.department, outlet, ctc: emp?.salary_ctc, bank,
+            noOt: otSeparate && isFactoryOutlet(outlet),
           });
           return { outlet, hdfc: isHdfc(bank), record };
         })
@@ -620,14 +758,86 @@ export default function RaniwalaPayrollSection({
         summaryKeys: [CTC_COL, 'GROSS SALARY', EARNED_CTC_COL, EARNED_GROSS_COL, 'BASIC', 'HRA', 'OVERTIME', 'ARREAR / INCENTIVE (+/-)', TOTAL_EARNINGS_COL,
           'PF EMPLOYEE', 'ESIC EMPLOYEE', 'ADVANCE DEDUCTED', 'TDS', 'LATE DEDUCTION', ADJUSTMENT_COL, 'RETENTION', 'TOTAL DEDUCTIONS', 'NET PAY',
           'PF EMPLOYER', 'ESIC EMPLOYER', 'ADVANCE BALANCE'],
+        // Budget on the Summary: Factory on its own, every other outlet as Office.
+        departmentTotals: {
+          ctcKey: CTC_COL, budgetKey: 'NET PAY',
+          split: (outlet) => (isFactoryOutlet(outlet) ? 'Factory' : 'Office'),
+          splitOrder: ['Factory', 'Office'],
+        },
         strongKeys: ['NET PAY', CTC_COL, EARNED_CTC_COL],
         notes: SHEET_NOTES,
+        formulas: SHEET_FORMULAS,
       });
       const outletPart = selectedOutletName ? `_${selectedOutletName.replace(/[^a-z0-9]+/gi, '_')}` : '_all_outlets';
       await downloadWorkbook(wb, `raniwala_${onlyLeft ? 'inactive_' : ''}salary_sheet_${year}-${String(month + 1).padStart(2, '0')}${outletPart}${processed ? '' : '_draft'}.xlsx`);
-      showToast(processed ? 'Salary sheet exported' : 'Draft salary sheet exported — payroll is not processed yet', 'success');
+      if (stale.length) {
+        showToast(`Salary sheet exported, but ${stale.length} employee(s) had their salary changed after processing — the sheet still has their old pay. Revert and process again.`, 'warning');
+      } else {
+        showToast(processed ? 'Salary sheet exported' : 'Draft salary sheet exported — payroll is not processed yet', 'success');
+      }
     } catch (err) {
       showToast('Could not build the salary sheet: ' + err.message, 'error');
+    }
+  };
+
+  // Factory OT sheet (from Oct 2026): the overtime the monthly salary leaves
+  // out, on the monthly gross (actual gross where set): gross ÷ month days ÷ 8
+  // per OT hour. Everyone at the Factory with OT hours this month.
+  const otSeparate = !split && factoryOtSeparate(year, month);
+  const otLines = rows.filter((r) => r.ot && r.ot.hours > 0 && (!outletProfileIds || outletProfileIds.has(r.emp.id)));
+  const exportOtSheet = async () => {
+    if (!otLines.length) return showToast('No Factory overtime this month', 'warning');
+    try {
+      const outletName = Object.fromEntries((outlets || []).map((o) => [o.id, o.name]));
+      const records = otLines
+        .map((r) => {
+          const e = r.emp;
+          const bank = sheetBank({ d: {} }, e);
+          return {
+            'EMP CODE': e.employee_id || '',
+            'EMPLOYEE NAME': fullName(e),
+            'DEPARTMENT': e.department || '',
+            'OUTLET': outletName[e.outlet_id] || '',
+            'BANK NAME': bank.bankName,
+            'BANK ACCOUNT NO': bank.bankAcc,
+            'IFSC': bank.ifsc,
+            'GROSS SALARY': Number(e.ctc) || 0,
+            'ACTUAL GROSS': Number(e.actual_gross) || '',
+            'OT ON': r.ot.base,
+            'MONTH DAYS': monthDays,
+            'PER HOUR': Math.round((r.ot.base / monthDays / 8) * 100) / 100,
+            'OT HOURS': r.ot.hours,
+            'OT AMOUNT': r.ot.pay,
+          };
+        })
+        .sort((a, b) => String(a['EMP CODE']).localeCompare(String(b['EMP CODE']), undefined, { numeric: true }));
+      const monthText = monthLabel(month, year);
+      const { default: ExcelJS } = await import('exceljs');
+      const wb = buildSalaryWorkbook(ExcelJS, {
+        groups: [{ outlet: 'Factory OT', records }],
+        title: `${tenant?.company_name || 'Raniwala'} — Factory OT Sheet — ${monthText}`,
+        subtitle: `Overtime paid apart from the monthly salary · ${processed ? 'payroll processed' : 'payroll not processed yet'} · generated ${new Date().toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })}`,
+        sections: [
+          { title: 'EMPLOYEE', color: 'FF1F3864', tint: 'FFD9E1F2', keys: ['EMP CODE', 'EMPLOYEE NAME', 'DEPARTMENT', 'OUTLET', 'BANK NAME', 'BANK ACCOUNT NO', 'IFSC'] },
+          { title: 'SALARY (FULL MONTH)', color: 'FF2F5597', tint: 'FFDDEBF7', keys: ['GROSS SALARY', 'ACTUAL GROSS', 'OT ON'] },
+          { title: 'OVERTIME', color: 'FF548235', tint: 'FFE2EFDA', keys: ['MONTH DAYS', 'PER HOUR', 'OT HOURS', 'OT AMOUNT'] },
+        ],
+        summaryKeys: ['OT AMOUNT'],
+        formulas: OT_SHEET_FORMULAS,
+        strongKeys: ['OT AMOUNT'],
+        notes: [
+          ['GROSS SALARY', 'Monthly gross salary in force for this month.'],
+          ['ACTUAL GROSS', 'Only for staff paid a lower fixed amount than the gross. Blank = paid on the gross.'],
+          ['OT ON', 'The amount OT is worked out on: the actual gross where set, else the monthly gross.'],
+          ['PER HOUR', 'OT on ÷ month days ÷ 8 hours.'],
+          ['OT HOURS', 'Payable OT hours this month: each day 2+ extra hours = 2, 3+ = 3, 5+ = 8 (every hour on the weekly off).'],
+          ['OT AMOUNT', 'Per hour × OT hours. Paid apart from the monthly salary — not in the salary sheet or the payslip.'],
+        ],
+      });
+      await downloadWorkbook(wb, `raniwala_factory_ot_sheet_${year}-${String(month + 1).padStart(2, '0')}.xlsx`);
+      showToast(`Factory OT sheet exported — ${records.length} employees, ${fmt(records.reduce((t, r) => t + r['OT AMOUNT'], 0))}`, 'success');
+    } catch (err) {
+      showToast('Could not build the OT sheet: ' + err.message, 'error');
     }
   };
 
@@ -683,21 +893,28 @@ export default function RaniwalaPayrollSection({
                   {row && !isManager && !split ? (
                     <input
                       className="form-input" type="number" min="0" max={monthDays} step="0.5"
-                      value={workDayOverrides[v.profileId] ?? monthDays}
-                      onChange={(ev) => setWorkDayOverrides((prev) => ({ ...prev, [v.profileId]: parseFloat(ev.target.value) || 0 }))}
-                      style={{ width: 65, padding: '5px 8px', fontSize: 12 }}
+                      // Shown after HR's late deduction (30 − 1.5 = 28.5 shows 28.5);
+                      // what HR types is the final figure, stored before the cut.
+                      value={Math.max(0, (workDayOverrides[v.profileId] ?? monthDays) - (lateDays[v.profileId] || 0))}
+                      onChange={(ev) => setWorkDayOverrides((prev) => ({ ...prev, [v.profileId]: (parseFloat(ev.target.value) || 0) + (lateDays[v.profileId] || 0) }))}
+                      style={{ width: 65, padding: '5px 8px', fontSize: 12, ...(hrPaidDays[v.profileId] !== undefined ? { borderColor: 'var(--primary)' } : {}) }}
                     />
                   ) : <span>{d.paidDays}</span>}
+                  {row && !isManager && !split && saveBtn(v.profileId, 'paid_days')}
+                  {row && !isManager && !split && hrPaidDays[v.profileId] !== undefined && (
+                    <div style={{ ...small, color: 'var(--primary)' }} title="Set by HR — kept until you change it">
+                      HR set · attendance {autoPaidDays[v.profileId] ?? monthDays}{' '}
+                      <button type="button" className="btn btn-outline btn-sm" style={{ padding: '0 5px', fontSize: 10 }}
+                        title="Go back to the days from attendance" onClick={() => onResetPaidDays(v.profileId)}>
+                        <i className="fas fa-undo" />
+                      </button>
+                    </div>
+                  )}
                   {running && daysSoFar[v.profileId] !== undefined
                     ? <><span style={small}> / {daysSoFar[v.profileId]}</span><div style={small}>days so far of {d.monthDays}</div></>
                     : <span style={small}> / {d.monthDays}</span>}
                   {(d.parts || []).length > 0 && (
                     <div style={small}>{d.parts.map((p) => `${p.paidDays}${p.pfOn ? '' : ' (no PF)'}`).join(' + ')}</div>
-                  )}
-                  {d.lateDays > 0 && (
-                    <div style={{ ...small, color: 'var(--danger)' }} title="Paid days after HR's late deduction">
-                      -{d.lateDays} late = <strong>{d.paidDays}</strong> paid
-                    </div>
                   )}
                 </td>
                 <td>
@@ -714,6 +931,7 @@ export default function RaniwalaPayrollSection({
                       style={{ width: 60, padding: '5px 8px', fontSize: 12 }}
                     />
                   ) : <span>{d.lateDays ? `${d.lateDays} day${d.lateDays === 1 ? '' : 's'}` : '—'}</span>}
+                  {row && !isManager && !split && saveBtn(v.profileId, 'late_days')}
                   {d.lateDeduction > 0 && <div style={{ ...small, color: 'var(--danger)' }}>-{fmt(d.lateDeduction)}</div>}
                 </td>
                 <td>
@@ -726,7 +944,14 @@ export default function RaniwalaPayrollSection({
                 </td>
                 <td>{fmt(d.basic)}<div style={small}>{d.basicPercent}%</div></td>
                 <td>{fmt(d.hra)}<div style={small}>{d.hraPercent}%</div></td>
-                <td>{money(d.overtime)}{d.overtimeHours ? <div style={small}>{d.overtimeHours} h</div> : null}</td>
+                <td>
+                  {money(d.overtime)}{d.overtimeHours ? <div style={small}>{d.overtimeHours} h</div> : null}
+                  {rowById[v.profileId]?.ot?.hours > 0 && (
+                    <div style={small} title="Factory: paid on the OT sheet, not in the monthly salary">
+                      OT sheet {fmt(rowById[v.profileId].ot.pay)} · {rowById[v.profileId].ot.hours} h
+                    </div>
+                  )}
+                </td>
                 <td title={arrearRemark(d)}>
                   {d.arrearNet ? <span style={{ color: d.arrearNet < 0 ? 'var(--danger)' : 'var(--success)' }}>{d.arrearNet < 0 ? '-' : '+'}{fmt(Math.abs(d.arrearNet))}</span> : '—'}
                   {(d.arrears || []).length > 0 && <div style={{ ...small, maxWidth: 160, whiteSpace: 'normal' }}>{arrearRemark(d)}</div>}
@@ -751,7 +976,7 @@ export default function RaniwalaPayrollSection({
                 </td>
                 <td style={{ color: 'var(--danger)' }}>{money(d.tds, '-')}</td>
                 <td style={{ color: 'var(--warning)' }}>
-                  {money(d.advanceDeducted, '-')}
+                  {d.advanceSkipped && !d.advanceDeducted ? <span style={{ fontSize: 12 }}>Skipped</span> : money(d.advanceDeducted, '-')}
                   {d.advanceOpening > 0 && <div style={small}>balance {fmt(d.advanceBalance)}</div>}
                 </td>
                 <td><strong style={{ color: v.net < 0 ? 'var(--danger)' : undefined }}>{fmt(v.net)}</strong></td>
@@ -784,6 +1009,27 @@ export default function RaniwalaPayrollSection({
             <span>
               <strong>{noGross.length}</strong> employee(s) have no gross salary yet (₹0 or the ₹1 placeholder), so their pay below is not real.
               Enter each one&apos;s monthly gross salary as <strong>Monthly CTC</strong> on the Employees page before processing.
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 8 }}>
+                {noGross.map((r) => (
+                  <Link key={r.emp.id} to={`/employees?edit=${r.emp.id}`} className="badge badge-danger" title="Open the employee to fill the salary">
+                    {r.emp.employee_id ? `${r.emp.employee_id} · ` : ''}{fullName(r.emp)}
+                  </Link>
+                ))}
+              </div>
+            </span>
+          </div>
+        </div>
+      )}
+      {stale.length > 0 && (
+        <div className="card" style={{ marginBottom: 16, borderColor: 'var(--danger)' }}>
+          <div style={{ padding: '12px 20px', fontSize: 13, display: 'flex', gap: 10 }}>
+            <i className="fas fa-exclamation-circle" style={{ color: 'var(--danger)', marginTop: 2 }} />
+            <span>
+              <strong>{stale.length}</strong> employee(s) had their salary for {monthLabel(month, year)} changed after this payroll was processed,
+              so their payslips and the salary sheet still have the old pay:{' '}
+              {stale.map((s) => `${s.name}${s.code ? ` (${s.code})` : ''} gross ${fmt(s.slipGross)} → ${fmt(s.gross)}${s.slipActual !== s.actual ? `, actual ${s.slipActual ? fmt(s.slipActual) : '—'} → ${s.actual ? fmt(s.actual) : '—'}` : ''}`).join('; ')}.
+              {' '}<strong>Revert</strong> and <strong>Process Payroll</strong> again to pay the new salary
+              {processed.released_at ? ' (these payslips are already visible to employees)' : ''}.
             </span>
           </div>
         </div>
@@ -809,6 +1055,13 @@ export default function RaniwalaPayrollSection({
         </div>
       )}
 
+      {!activePart && (
+        <RaniwalaRetentionPanel
+          tenant={tenant} month={month} year={year} rows={rows} processed={processed}
+          readOnly={isManager} leavers={leavers} onSettingsSaved={onSettingsSaved}
+        />
+      )}
+
       <div className="card">
         <div className="card-header">
           <div>
@@ -820,6 +1073,20 @@ export default function RaniwalaPayrollSection({
             </div>
           </div>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+            {!processed && !isManager && inputsStatus !== 'idle' && (
+              <span style={{ fontSize: 12, color: inputsStatus === 'error' ? 'var(--danger)' : 'var(--text-muted)' }}
+                title="Paid days and late deduction days are saved as you type">
+                {inputsStatus === 'saving' && <><i className="fas fa-spinner fa-spin" /> Saving…</>}
+                {inputsStatus === 'saved' && <><i className="fas fa-check" /> All saved</>}
+                {inputsStatus === 'error' && <><i className="fas fa-exclamation-circle" /> Not saved — press Save again</>}
+              </span>
+            )}
+            {!processed && !isManager && unsavedIds.length > 0 && (
+              <button className="btn btn-primary btn-sm" onClick={onSaveInputs} disabled={inputsStatus === 'saving'}
+                title="Save every paid days / late deduction figure typed">
+                <i className="fas fa-save" /> Save ({new Set(unsavedIds.map((k) => k.split(':')[0])).size})
+              </button>
+            )}
             {processed
               ? <span className="badge badge-success"><i className="fas fa-check" /> Processed</span>
               : <span className="badge badge-warning">Not Processed</span>}
@@ -832,6 +1099,12 @@ export default function RaniwalaPayrollSection({
             <button className="btn btn-outline btn-sm" onClick={() => exportRegister()} title="Every working employee with every component (inactive employees have their own sheet)">
               <i className="fas fa-file-excel" /> Salary Sheet
             </button>
+            {otSeparate && !isManager && (
+              <button className="btn btn-outline btn-sm" onClick={exportOtSheet} disabled={!otLines.length}
+                title="Factory overtime, paid apart from the monthly salary (on the monthly gross, actual gross where set)">
+                <i className="fas fa-clock" /> Factory OT Sheet{otLines.length ? ` (${otLines.length})` : ''}
+              </button>
+            )}
             {processed && (
               <>
                 <button className="btn btn-outline btn-sm" onClick={onExportGL} title="Department-level debit/credit journal">

@@ -1326,6 +1326,22 @@ body:has(.modal-overlay.show, [role="dialog"][aria-modal="true"]) .assistant-flo
 .att-cal-day.weekend { background: var(--bg); color: var(--text-muted); }
 .att-cal-day.future { opacity: 0.35; }
 .att-cal-day.selected { outline: 2px solid var(--primary); outline-offset: -2px; font-weight: 700; }
+/* Raniwala: leave = light blue tile with dark blue text "On Leave" (light shade like
+   the other tiles, a different blue from the violet holiday); the month's graced
+   day = full grey tile. [data-ui] in the selector so it also wins over the CrewCore
+   theme colours. */
+.att-calendar.rw .att-cal-day.leave,
+[data-ui] .att-calendar.rw .att-cal-day.leave,
+.att-calendar.rw .att-cal-day.leave:hover { background: #DBEAFE; color: #1E3A8A; }
+.att-calendar.rw .att-cal-day.graced,
+[data-ui] .att-calendar.rw .att-cal-day.graced,
+.att-calendar.rw .att-cal-day.graced:hover { background: #B4B8BF; color: #1F2937; }
+.att-calendar.rw .att-cal-day.leave .day-hours { color: #1E3A8A; font-weight: 600; }
+.rw-on-leave-pill {
+  display: inline-block; padding: 1px 8px; border-radius: 12px; font-size: 11px; font-weight: 600;
+  background: #DBEAFE; color: #1E3A8A; border: 1px solid #93C5FD;
+}
+.att-calendar.rw .att-cal-day.graced .day-hours { color: #374151; }
 
 /* ======================== ATTENDANCE SUMMARY ======================== */
 .att-summary-bar {

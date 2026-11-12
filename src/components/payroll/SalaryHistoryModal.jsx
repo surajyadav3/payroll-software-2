@@ -61,7 +61,8 @@ export default function SalaryHistoryModal({ show, onClose, employee, tenantId }
     months.sort((a, b) => b.year - a.year || b.month - a.month || a.label.localeCompare(b.label));
   }
 
-  const current = data?.revisions[0];
+  // A change saved for a later month is not the current salary yet.
+  const current = data?.revisions.find((r) => !r.pending);
 
   return (
     <Modal show={show} onClose={onClose} title={`Salary History — ${fullName(employee || {})}`} width="980px"
@@ -103,7 +104,10 @@ export default function SalaryHistoryModal({ show, onClose, employee, tenantId }
                 <tbody>
                   {data.revisions.map((r) => (
                     <tr key={r.id}>
-                      <td>{r.effective_from ? fmtYmd(r.effective_from) : '—'}</td>
+                      <td>
+                        {r.effective_from ? fmtYmd(r.effective_from) : '—'}
+                        {r.pending && <div style={small}>Not applied yet — current salary until then</div>}
+                      </td>
                       <td>{money(r.gross)}{r.prev_gross != null && Number(r.prev_gross) !== Number(r.gross) && <div style={small}>was {money(r.prev_gross)}</div>}</td>
                       <td>{money(r.ctc)}{r.prev_ctc != null && Number(r.prev_ctc) !== Number(r.ctc) && <div style={small}>was {money(r.prev_ctc)}</div>}</td>
                       <td>{money(r.actual_gross)}{r.prev_actual_gross != null && Number(r.prev_actual_gross) !== Number(r.actual_gross) && <div style={small}>was {money(r.prev_actual_gross)}</div>}</td>

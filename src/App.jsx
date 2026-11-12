@@ -37,6 +37,7 @@ import WFHRequestsPage from './pages/dashboard/WFHRequestsPage';
 import VerificationRequestsPage from './pages/dashboard/VerificationRequestsPage';
 import SpecialRequestsPage from './pages/dashboard/SpecialRequestsPage';
 import EmployeeCalendarPage from './pages/dashboard/EmployeeCalendarPage';
+import LowAttendancePage from './pages/dashboard/LowAttendancePage';
 import LiveTrackingPage from './pages/dashboard/LiveTrackingPage';
 import MasterReportPage from './pages/dashboard/MasterReportPage';
 import GroupDashboardPage from './pages/dashboard/GroupDashboardPage';
@@ -49,6 +50,7 @@ import PIPPage from './pages/dashboard/PIPPage';
 import OneOnOnesPage from './pages/dashboard/OneOnOnesPage';
 import TaxSlabsPage from './pages/dashboard/TaxSlabsPage';
 import PfDifferencePage from './pages/dashboard/PfDifferencePage';
+import IncrementListPage from './pages/dashboard/IncrementListPage';
 import SalaryAdditionsPage from './pages/dashboard/SalaryAdditionsPage';
 import LeaveTypesPage from './pages/dashboard/LeaveTypesPage';
 import LeaveBalancesPage from './pages/dashboard/LeaveBalancesPage';
@@ -66,7 +68,7 @@ import OffboardingPage from './pages/dashboard/OffboardingPage';
 import MyOffboardingPage from './pages/employee/MyOffboardingPage';
 import AssetsPage from './pages/dashboard/AssetsPage';
 import MyAssetsPage from './pages/employee/MyAssetsPage';
-import { CrewShell, WorkPage, MyWorkPage, ProjectPage, ChatPage, MentionsPage, PerformancePage } from './crew/routes';
+import { CrewShell, WorkPage, MyWorkPage, ProjectPage, ChatPage, MentionsPage, PerformancePage, MeetingRoomPage, MeetingPage } from './crew/routes';
 import HelpPage from './pages/dashboard/HelpPage';
 import MeetingsPage from './pages/dashboard/MeetingsPage';
 import CareersPage from './pages/CareersPage';
@@ -187,6 +189,7 @@ export default function App() {
         <Route path="/payslips" element={<PrivateRoute payroll allowedRoles={['admin', 'superadmin']} featureKey="payslips"><PayslipsPage /></PrivateRoute>} />
         <Route path="/tax-slabs" element={<PrivateRoute payroll allowedRoles={['admin', 'superadmin']} featureKey="tax_slabs"><TaxSlabsPage /></PrivateRoute>} />
         <Route path="/pf-difference" element={<PrivateRoute payroll allowedRoles={['admin', 'superadmin']} featureKey="run_payroll"><PfDifferencePage /></PrivateRoute>} />
+        <Route path="/increments" element={<PrivateRoute payroll allowedRoles={['admin', 'superadmin']} featureKey="run_payroll"><IncrementListPage /></PrivateRoute>} />
         <Route path="/salary-additions" element={<PrivateRoute payroll allowedRoles={['admin', 'superadmin']} featureKey="salary_additions"><SalaryAdditionsPage /></PrivateRoute>} />
         <Route path="/leaves" element={<PrivateRoute allowedRoles={['admin', 'superadmin']} featureKey="leave_requests"><LeavesPage /></PrivateRoute>} />
         <Route path="/leave-types" element={<PrivateRoute settings allowedRoles={['admin', 'superadmin']} featureKey="leave_setup"><LeaveTypesPage /></PrivateRoute>} />
@@ -194,6 +197,7 @@ export default function App() {
         <Route path="/advances" element={<PrivateRoute payroll allowedRoles={['admin', 'superadmin']} featureKey="advances_loans"><AdvancesPage /></PrivateRoute>} />
         <Route path="/special-requests" element={<PrivateRoute allowedRoles={['admin', 'superadmin']} featureKey="special_requests"><SpecialRequestsPage /></PrivateRoute>} />
         <Route path="/employee-calendar" element={<PrivateRoute allowedRoles={['admin', 'superadmin']} featureKey="employee_calendar"><EmployeeCalendarPage /></PrivateRoute>} />
+        <Route path="/low-attendance" element={<PrivateRoute allowedRoles={['admin', 'superadmin']} featureKey="employee_calendar"><LowAttendancePage /></PrivateRoute>} />
         <Route path="/live-tracking" element={<PrivateRoute allowedRoles={['admin', 'superadmin']} featureKey="live_tracking"><LiveTrackingPage /></PrivateRoute>} />
         <Route path="/master-report" element={<PrivateRoute allowedRoles={['admin', 'superadmin']} featureKey="master_report"><MasterReportPage /></PrivateRoute>} />
         <Route path="/settings" element={<PrivateRoute settings allowedRoles={['admin', 'superadmin']}><SettingsPage /></PrivateRoute>} />
@@ -307,6 +311,10 @@ export default function App() {
         </Route>
         <Route element={<PrivateRoute allowedRoles={WORK_ROLES} featureKey="team_chat"><CrewShell title="Messages" breadcrumb="Where you were mentioned" /></PrivateRoute>}>
           <Route path="/work/mentions" element={<MentionsPage />} />
+        </Route>
+        <Route element={<PrivateRoute allowedRoles={WORK_ROLES} featureKey="meeting_room"><CrewShell title="Meeting Room" breadcrumb="Team meetings with an AI note taker" /></PrivateRoute>}>
+          <Route path="/meeting-room" element={<MeetingRoomPage />} />
+          <Route path="/meeting-room/:id" element={<MeetingPage />} />
         </Route>
         <Route element={<PrivateRoute allowedRoles={WORK_ROLES} featureKey={['performance_kras', 'performance_reviews']}><CrewShell title="Performance" breadcrumb="Goals, KPIs, reviews and results" /></PrivateRoute>}>
           <Route path="/performance" element={<PerformancePage />} />

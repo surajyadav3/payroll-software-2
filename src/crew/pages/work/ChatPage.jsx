@@ -1,16 +1,20 @@
 import { useQueryClient } from '@tanstack/react-query';
-import { AtSign, Hash, Lock, MessageCircle, Plus, Search, SquarePen, Users } from 'lucide-react';
+import { AtSign, Hash, Lock, MessageCircle, Paperclip, Plus, Search, SquarePen, Users, X } from 'lucide-react';
 import { useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { PeoplePicker } from '@/crew/components/work/PeoplePicker';
 import { Avatar, Button, Card, cx, Drawer, EmptyState, ErrorState, Field, Input, Skeleton, TextField, useToast } from '@/crew/components/ui';
 import { api, ApiError } from '@/crew/lib/api';
+import { useOnline } from '@/crew/lib/chatLive';
 import { useChannels } from '@/crew/lib/work';
 import { Conversation } from './Conversation';
 import { TaskDrawer } from './TaskDrawer';
 /** Company messaging: #general, channels, project channels and direct messages. */
 export function ChatPage() {
     const channels = useChannels();
+    const online = useOnline();
+    const [found, setFound] = useState(null);   // message search results (null = not searching)
+    const [searching, setSearching] = useState(false);
     const [params, setParams] = useSearchParams();
     const navigate = useNavigate();
     const [q, setQ] = useState('');
@@ -24,6 +28,20 @@ export function ChatPage() {
     const projects = all.filter((c) => c.kind === 'project' && c.member).filter(filter);
     const direct = all.filter((c) => c.kind === 'direct').filter(filter);
     const open = (id) => setParams({ c: id }, { replace: false });
+    async function searchMessages(e) {
+        e?.preventDefault();
+        if (q.trim().length < 2) return;
+        setSearching(true);
+        try {
+            setFound((await api('/work/messages/search', { query: { q: q.trim() } })).data);
+        }
+        catch {
+            setFound([]);
+        }
+        finally {
+            setSearching(false);
+        }
+    }
     return (<div className="flex h-full min-h-0">
       {/* Phones: the list, or one conversation full width (with a way back). */}
       <aside className={cx('w-full shrink-0 flex-col border-r border-border bg-surface md:flex md:w-72', params.get('c') ? 'hidden' : 'flex')}>
@@ -32,8 +50,18 @@ export function ChatPage() {
           <button onClick={() => setCreating('direct')} className="rounded-lg p-1.5 text-fg-muted hover:bg-bg-subtle hover:text-fg" title="New message" aria-label="New message"><SquarePen className="size-4"/></button>
         </div>
         <div className="p-3">
-          <div className="relative"><Search className="pointer-events-none absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-fg-subtle"/><Input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Find a conversation" className="h-9 pl-8"/></div>
+          <form onSubmit={searchMessages} className="relative"><Search className="pointer-events-none absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-fg-subtle"/><Input value={q} onChange={(e) => { setQ(e.target.value); if (!e.target.value) setFound(null); }} placeholder="Find a conversation or message" className="h-9 pl-8 pr-8"/>
+            {q && <button type="button" onClick={() => { setQ(''); setFound(null); }} className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-fg-subtle hover:text-fg" aria-label="Clear"><X className="size-4"/></button>}
+          </form>
+          {q.trim().length >= 2 && found === null && <button onClick={() => void searchMessages()} className="mt-2 flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-sm text-brand-text hover:bg-brand-surface"><Search className="size-4"/>{searching ? 'Searching…' : `Search messages for “${q.trim()}”`}</button>}
         </div>
+        {found !== null ? (<div className="min-h-0 flex-1 overflow-y-auto px-2 pb-4 scroll-quiet">
+            <div className="flex items-center justify-between px-2 pb-1 text-[11px] font-semibold uppercase tracking-wider text-fg-subtle">{found.length} {found.length === 1 ? 'message' : 'messages'}<button onClick={() => setFound(null)} className="normal-case tracking-normal text-brand-text">Back to conversations</button></div>
+            {found.length === 0 ? <p className="px-2 py-3 text-sm text-fg-muted">Nothing found in your conversations.</p> : found.map((m) => (<button key={m.id} onClick={() => setParams({ c: m.channelId, m: m.threadRootId ?? m.id })} className="block w-full rounded-lg px-2 py-2 text-left hover:bg-bg-subtle">
+                <div className="flex items-baseline gap-2 text-xs"><span className="font-semibold text-fg">{m.author?.name}</span><span className="truncate text-fg-subtle">{m.channelTitle ?? 'Direct message'}</span><span className="ml-auto shrink-0 text-fg-subtle">{new Date(m.createdAt).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}</span></div>
+                <div className="line-clamp-2 text-sm text-fg-muted">{m.body || (m.attachments?.length ? <span className="flex items-center gap-1"><Paperclip className="size-3.5"/>{m.attachments.map((a) => a.name).join(', ')}</span> : '')}</div>
+              </button>))}
+          </div>) : (
         <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-4 scroll-quiet">
           <button onClick={() => navigate('/work/mentions')} className="mb-2 flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-sm text-fg-muted hover:bg-bg-subtle hover:text-fg"><AtSign className="size-4"/>Mentions</button>
           {channels.isLoading ? <Skeleton className="h-40"/> : (<>
@@ -42,14 +70,14 @@ export function ChatPage() {
               </Section>
               {projects.length > 0 && <Section title="Projects">{projects.map((c) => <Item key={c.id} c={c} active={c.id === selected} onClick={() => open(c.id)}/>)}</Section>}
               <Section title="Direct messages" action={() => setCreating('direct')}>
-                {direct.length === 0 ? <p className="px-2 py-1 text-xs text-fg-subtle">No conversations yet.</p> : direct.map((c) => <Item key={c.id} c={c} active={c.id === selected} onClick={() => open(c.id)}/>)}
+                {direct.length === 0 ? <p className="px-2 py-1 text-xs text-fg-subtle">No conversations yet.</p> : direct.map((c) => <Item key={c.id} c={c} active={c.id === selected} online={c.people.length === 1 && online.has(c.people[0]?.employeeId)} onClick={() => open(c.id)}/>)}
               </Section>
             </>)}
-        </div>
+        </div>)}
       </aside>
       <main className={cx('min-w-0 flex-1 flex-col bg-bg md:flex', params.get('c') ? 'flex' : 'hidden')}>
         <button onClick={() => setParams({})} className="flex items-center gap-1 border-b border-border px-4 py-2 text-sm text-brand-text md:hidden">← All conversations</button>
-        {channels.error ? <div className="p-6"><ErrorState error={channels.error}/></div> : selected ? (<div className="min-h-0 flex-1"><Conversation key={selected} channelId={selected} focusMessageId={focus} onOpenTask={setTask}/></div>) : (<div className="p-6"><Card><EmptyState icon={<MessageCircle className="size-6"/>} title="No conversations yet" body="Start a channel for your team or message a colleague."/></Card></div>)}
+        {channels.error ? <div className="p-6"><ErrorState error={channels.error}/></div> : selected ? (<div className="min-h-0 flex-1"><Conversation key={selected} channelId={selected} focusMessageId={focus} onOpenTask={setTask} online={online}/></div>) : (<div className="p-6"><Card><EmptyState icon={<MessageCircle className="size-6"/>} title="No conversations yet" body="Start a channel for your team or message a colleague."/></Card></div>)}
       </main>
       <NewChannel open={creating === 'channel'} onClose={() => setCreating(null)} onCreated={open}/>
       <NewDirect open={creating === 'direct'} onClose={() => setCreating(null)} onCreated={open}/>
@@ -65,10 +93,10 @@ function Section({ title, action, children }) {
       <div className="space-y-0.5">{children}</div>
     </div>);
 }
-function Item({ c, active, onClick }) {
-    const unread = c.unread > 0 && !c.muted;
+function Item({ c, active, onClick, online }) {
+    const unread = c.unread > 0 && c.notify !== 'none';
     return (<button onClick={onClick} className={cx('flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-sm transition', active ? 'bg-brand-surface text-brand-text' : unread ? 'font-semibold text-fg hover:bg-bg-subtle' : 'text-fg-muted hover:bg-bg-subtle hover:text-fg')}>
-      {c.kind === 'direct' ? (c.people.length > 1 ? <Users className="size-4 shrink-0"/> : <Avatar name={c.people[0]?.name ?? '?'} size="sm"/>) : c.kind === 'private' ? <Lock className="size-4 shrink-0"/> : <Hash className="size-4 shrink-0"/>}
+      {c.kind === 'direct' ? (c.people.length > 1 ? <Users className="size-4 shrink-0"/> : <span className="relative shrink-0"><Avatar name={c.people[0]?.name ?? '?'} size="sm"/>{online && <span className="absolute -bottom-0.5 -right-0.5 size-2.5 rounded-full border-2 border-surface bg-success-solid" title="Online"/>}</span>) : c.kind === 'private' ? <Lock className="size-4 shrink-0"/> : <Hash className="size-4 shrink-0"/>}
       <span className={cx('min-w-0 flex-1 truncate', !c.member && 'italic opacity-70')}>{c.kind === 'direct' ? c.title : c.name}</span>
       {c.mentions > 0 ? <span className="rounded-full bg-ember-500 px-1.5 text-[11px] font-bold text-white">@{c.mentions}</span> : unread ? <span className="rounded-full bg-brand px-1.5 text-[11px] font-bold text-on-brand">{c.unread > 99 ? '99+' : c.unread}</span> : null}
     </button>);

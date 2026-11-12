@@ -192,7 +192,7 @@ test('day type: weekly off is the outlet\'s own (Delhi off Monday, Sunday is a w
   assert.equal(type('office', '2026-10-07', [{ date: '2026-10-07', outlet_id: 'delhi' }]), 'Working day');
 });
 
-test('register: sandwich rule — a weekly off between two absent days is A, a holiday stays HOL', () => {
+test('register: sandwich rule — a weekly off or (3 Nov) a holiday between two absent days is A', () => {
   const sandwichTenant = { weekly_off_days: [0], sandwich_rule_enabled: true, sandwich_rule_from: '2026-10-01' };
   const p = rec('Present', 9, '10:00', '19:00');
   // Sat 10 absent, Sun 11 off, Mon 12 absent; Thu 1 absent, Fri 2 holiday, Sat 3 absent.
@@ -202,7 +202,7 @@ test('register: sandwich rule — a weekly off between two absent days is A, a h
   const entries = build({ attByProfile: { e1: att }, tenant: sandwichTenant, ...args });
   const reg = (t) => Object.fromEntries(buildRegister({ entries, tenant: t, outlets, ...args }).rows[0].cells.map((c) => [c.date, c.code]));
   const on = reg(sandwichTenant);
-  assert.equal(on['2026-10-02'], 'HOL');
+  assert.equal(on['2026-10-02'], 'A');
   assert.equal(on['2026-10-11'], 'A');
   assert.equal(on['2026-10-04'], 'WO'); // Sat 3 absent but Mon 5 present
   assert.equal(reg(tenant)['2026-10-11'], 'WO');

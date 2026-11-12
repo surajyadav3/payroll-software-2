@@ -1036,6 +1036,24 @@ export async function fetchEarlyLateGraceDay(profileId, date) {
 }
 
 /** HR: 'grant' (mark as graced), 'remove' or 'auto' the day's grace; move = take it off the day holding it. */
+/**
+ * HR sets one day's status from the Employee Calendar (20261031_2): Present,
+ * Late, Half Day, Absent, or Grace (Present with the month's one late arrival
+ * / early left grace; `move` takes it from the day holding it). One DB
+ * transaction: manual punches + audit row, and the employee is notified, so
+ * their web/app attendance reloads at once. GRACE_USED:<date> when the grace
+ * is already used and `move` is false.
+ */
+export async function hrEditAttendanceDay(profileId, date, { status, clockIn = '', clockOut = '', reason = '', kind = null, move = false }) {
+  const { data, error } = await supabase.rpc('hr_edit_attendance_day', {
+    p_profile_id: profileId, p_date: date, p_status: status,
+    p_clock_in: clockIn || null, p_clock_out: clockOut || null,
+    p_reason: reason, p_kind: status === 'Grace' ? kind : null, p_move: move,
+  });
+  if (error) throw error;
+  return data;
+}
+
 export async function setEarlyLateGrace(attendanceId, action, { kind = null, reason = '', move = false } = {}) {
   const { data, error } = await supabase.rpc('hr_set_early_late_grace', {
     p_attendance_id: attendanceId, p_action: action, p_kind: kind, p_reason: reason, p_move: move,

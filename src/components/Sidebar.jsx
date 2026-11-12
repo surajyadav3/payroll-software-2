@@ -3,6 +3,7 @@ import { Link, useLocation } from 'react-router-dom';
 import { useAuth } from '@/context/AuthContext';
 import { useOutletView } from '@/context/OutletViewContext';
 import { useFeatures } from '@/context/FeatureContext';
+import { useNotifications } from '@/context/NotificationContext';
 import { getInitials, fullName, isRaniwalaTenant, isHrSupport } from '@/lib/helpers';
 import { fetchMyL1Members } from '@/services/l1Service';
 
@@ -41,7 +42,8 @@ const WORK_SECTION = {
   items: [
     { label: 'My Work', icon: 'fa-list-check', href: '/work/me', featureKey: 'tasks' },
     { label: 'Tasks & Projects', icon: 'fa-diagram-project', href: '/work', featureKey: 'tasks', matchPrefix: ['/work/projects/'] },
-    { label: 'Messages', icon: 'fa-comments', href: '/work/chat', featureKey: 'team_chat', matchPrefix: ['/work/mentions'] },
+    { label: 'Messages', icon: 'fa-comments', href: '/work/chat', featureKey: 'team_chat', matchPrefix: ['/work/mentions'], badge: 'chat' },
+    { label: 'Meeting Room', icon: 'fa-video', href: '/meeting-room', featureKey: 'meeting_room', matchPrefix: ['/meeting-room/'] },
   ],
 };
 const MEETINGS_NAV_ITEM = { label: 'Meeting Notes', icon: 'fa-microphone-lines', href: '/meetings', featureKey: 'ai_meetings' };
@@ -105,6 +107,7 @@ const HR_WORKFORCE_ITEMS = [
       { label: 'ESSL Records', href: '/essl-records', featureKey: 'attendance', raniwalaOnly: true },
       { label: 'Shift Roster', href: '/shift-roster', featureKey: 'shift_roster' },
       { label: 'Employee Calendar', href: '/employee-calendar', featureKey: 'employee_calendar' },
+      { label: 'Low Attendance', href: '/low-attendance', featureKey: 'employee_calendar', raniwalaOnly: true },
     ],
   },
   { label: 'Live Tracking', icon: 'fa-location-crosshairs', href: '/live-tracking', featureKey: 'live_tracking' },
@@ -194,6 +197,8 @@ const NAV_CONFIG = {
             { label: 'Income Tax Slabs', href: '/tax-slabs', featureKey: 'tax_slabs' },
             // Arrears for a payroll month + Sept 2026's PF taken above the new cap.
             { label: 'Difference', href: '/pf-difference', featureKey: 'run_payroll', raniwalaOnly: true },
+            // Who got an increment, from when, from how much to how much + salary month by month.
+            { label: 'Increment List', href: '/increments', featureKey: 'run_payroll', raniwalaOnly: true },
           ],
         },
       ],
@@ -558,14 +563,26 @@ function itemMatchesPath(item, pathname) {
   return !!item.flyout?.some((f) => itemMatchesPath(f, pathname));
 }
 
+// Messages badge (20261105_2): conversations with unread chat notifications — a direct message,
+// a mention, a reply to your thread, or a channel set to "all messages". Read from the bell's
+// already-loaded list, so it costs no extra request; reading the conversation clears it.
+const CHAT_TYPES = new Set(['chat_message', 'chat_mention', 'chat_reply']);
+function useNavBadge(kind) {
+  const { notifications } = useNotifications() ?? {};
+  if (kind !== 'chat' || !notifications) return 0;
+  return new Set(notifications.filter((n) => !n.is_read && CHAT_TYPES.has(n.type)).map((n) => n.related_id)).size;
+}
+
 function NavItem({ item, pathname, onClose }) {
   const isActive = itemMatchesPath(item, pathname);
+  const badge = useNavBadge(item.badge);
 
   if (!item.flyout) {
     return (
       <Link to={item.href} className={`nav-item ${isActive ? 'active' : ''}`} onClick={onClose}>
         <span className="icon"><i className={`fas ${item.icon}`} /></span>
         {item.label}
+        {badge > 0 && <span className="nav-badge">{badge > 99 ? '99+' : badge}</span>}
       </Link>
     );
   }

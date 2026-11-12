@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
-import { fullName } from '@/lib/helpers';
+import { fullName, isRaniwalaHrLogin } from '@/lib/helpers';
 import { fmtYmd } from '@/lib/raniwalaPayroll';
 
 const muted = { color: 'var(--text-muted)' };
@@ -50,7 +50,7 @@ export default function RaniwalaSetupCheck({ gaps }) {
  */
 export function raniwalaSetupGaps({ employees, attendance, esslCodes, monthStart, monthEnd, today }) {
   // HR's own logins (no EMP code, role admin) are not staff to be paid.
-  const staff = employees.filter((e) => !(e.role === 'admin' && !e.employee_id));
+  const staff = employees.filter((e) => !isRaniwalaHrLogin(e));
   const withAtt = new Set(attendance.map((a) => a.profile_id));
   const started = monthStart <= today;
   const inMonth = (e) => (!e.join_date || e.join_date <= monthEnd) && (!e.exit_date || e.exit_date >= monthStart);
@@ -78,7 +78,7 @@ export function raniwalaSetupGaps({ employees, attendance, esslCodes, monthStart
     },
     {
       key: 'att', short: 'no attendance', title: 'No attendance this month',
-      effect: 'Paid the full month (from the joining date) as if attendance is not tracked for them. If they should be punching, check their ESSL code and the machine.',
+      effect: 'No present day, so nothing is paid but approved paid leave — weekly offs and holidays are not paid either. If they should be punching, check their ESSL code and the machine; to pay them anyway, type their paid days.',
       items: started ? staff.filter((e) => inMonth(e) && !withAtt.has(e.id) && !(e.join_date && e.join_date > today)).map((e) => item(e)) : [],
     },
     {

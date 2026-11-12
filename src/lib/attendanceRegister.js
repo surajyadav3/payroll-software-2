@@ -225,9 +225,9 @@ export function registerOutletScope({ employees, outlets = [], selectedOutletId 
 }
 
 // Sandwich rule (20261020_1), as Run Payroll counts it (lib/paidDays): a
-// weekly off with nothing recorded whose nearest working day on both sides,
-// stepping over other weekly offs and holidays, is 'A' is unpaid, so it is
-// shown as 'A' too (`sandwich: true`). A holiday stays 'HOL'. A neighbour
+// weekly off or (since 3 Nov 2026) a holiday with nothing recorded whose
+// nearest working day on both sides, stepping over other weekly offs and
+// holidays, is 'A' is unpaid, so it is shown as 'A' too (`sandwich: true`). A neighbour
 // outside the range, or today (not over yet), leaves the weekly off as 'WO'.
 // Leave on both sides needs nothing here: the DB writes that weekly off as a
 // 'Leave' row. Not in a month closed from HR's sheet.
@@ -242,7 +242,7 @@ function markSandwichAbsences(cells, tenant, today) {
   };
   // Decide every weekly off from the codes as they were, then mark.
   const sandwiched = cells.map((c, i) => {
-    if (c.code !== 'WO' || c.date < from || RANIWALA_SHEET_SETTLED_MONTHS.includes(c.date.slice(0, 7))) return false;
+    if (!off(c) || c.date < from || RANIWALA_SHEET_SETTLED_MONTHS.includes(c.date.slice(0, 7))) return false;
     const before = neighbour(i, -1);
     const after = neighbour(i, 1);
     return before?.code === 'A' && after?.code === 'A' && after.date < today;

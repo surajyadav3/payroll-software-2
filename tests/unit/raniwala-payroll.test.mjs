@@ -5,7 +5,9 @@ import assert from 'node:assert/strict';
 import {
   raniwalaStructure, raniwalaPf, raniwalaEsic, retentionFor, probationEndDate,
   advanceEligibility, calcRaniwalaPay, raniwalaSlipDetails, raniwalaBreakup,
+  advanceLastMonth, advanceMonthKey, retentionLastMonth, monthsThrough, retentionReview,
   RANIWALA_PF_RULES, raniwalaSplitFor, raniwalaPartPay, partSlipDetails, partFromLine, raniwalaPfDifference,
+  raniwalaPfMandatory, raniwalaEsicMandatory, retentionStatusToday, retentionDecided,
 } from '../../src/lib/raniwalaPayroll.js';
 
 // October 2026 has 31 days.
@@ -98,9 +100,13 @@ test('paid days pro-rate the gross, and Basic + HRA still add up to it', () => {
   assert.equal(oct({ paidDays: 0 }).netPay, 0);
 });
 
-test('PF can be switched off for an employee; ESIC cannot — it follows the Basic', () => {
-  const p = oct({ settings: { pf_applicable: false, esic_applicable: false } });
-  assert.deepEqual([p.pf.employee, p.pf.employer, p.esic.employee, p.netPay], [0, 0, 113, 20000 - 113]);
+test('PF can be switched off above a Basic of 25,000 (September and earlier: for anyone)', () => {
+  // Gross 40,000 -> Basic 30,000: HR's tick decides.
+  const p = oct({ gross: 40000, settings: { pf_applicable: false } });
+  assert.deepEqual([p.pf.employee, p.pf.employer, p.esic.employee, p.netPay], [0, 0, 0, 40000]);
+  // September 2026 is before the compulsory-PF rule.
+  const sept = calcRaniwalaPay({ gross: 20000, paidDays: 30, monthDays: 30, year: 2026, month: 8, settings: { pf_applicable: false } });
+  assert.deepEqual([sept.pf.employee, sept.pf.employer, sept.esic.employee, sept.netPay], [0, 0, 113, 20000 - 113]);
 });
 
 test('retention is taken only while probation runs past the month', () => {
@@ -123,10 +129,36 @@ test('retention is a share of the gross earned and stops by itself after probati
   assert.equal(after.deductions.some((d) => d.name.startsWith('Retention')), false);
 });
 
-test('probation completes on the date HR set, else joining date + probation months', () => {
+test('probation completes on the date HR set, else joining date + probation months, else the mandatory 6 months', () => {
   assert.equal(probationEndDate({ join_date: '2026-09-01', probation_months: 6 }, null), '2027-03-01');
   assert.equal(probationEndDate({ join_date: '2026-09-01', probation_months: 6 }, { probation_end_date: '2026-12-15' }), '2026-12-15');
-  assert.equal(probationEndDate({ join_date: '2026-09-01', probation_months: 0 }, null), null);
+  assert.equal(probationEndDate({ join_date: '2026-09-01', probation_months: 9 }, null), '2027-06-01');
+  // No months filled -> the mandatory 6 months (user, 12 Nov 2026).
+  assert.equal(probationEndDate({ join_date: '2026-09-01', probation_months: 0 }, null), '2027-03-01');
+  assert.equal(probationEndDate({ join_date: null, probation_months: 0 }, null), null);
+});
+
+test('retention status today: taken / not filled / none / ended, and extensions', () => {
+  const today = '2026-11-12';
+  const emp = { join_date: '2026-10-20', probation_months: 0 };
+  const st = (settings, e = emp) => retentionStatusToday({ emp: e, settings, today });
+  // On probation (ends 2027-04-20), never decided -> HR is asked.
+  assert.equal(st(null).status, 'not-filled');
+  assert.equal(st({ retention_percent: 0 }).status, 'not-filled');
+  // HR picked None on purpose -> no question.
+  assert.equal(st({ retention_percent: 0, retention_set_at: '2026-11-12T10:00:00Z' }).status, 'none');
+  // A rate counts as decided even without the stamp (rows before 20261112_3).
+  const taken = st({ retention_percent: 10 });
+  assert.deepEqual([taken.status, taken.decided, taken.percent, taken.probationEnd], ['taken', true, 10, '2027-04-20']);
+  // After 6 months the rate stays stored but nothing is taken -> ended.
+  const old = { join_date: '2026-03-01', probation_months: 0 };
+  assert.equal(st({ retention_percent: 5 }, old).status, 'ended');
+  assert.equal(st(null, old).status, 'completed');
+  // HR extended probation past joining + 6 months -> still taken, flagged extended.
+  const ext = st({ retention_percent: 5, probation_end_date: '2026-12-01' }, old);
+  assert.deepEqual([ext.status, ext.extended], ['taken', true]);
+  assert.equal(st({ retention_percent: 5, probation_end_date: '2027-04-20' }).extended, false);
+  assert.equal(retentionDecided({ retention_set_at: null }), false);
 });
 
 test('an advance needs one completed year of service', () => {
@@ -142,6 +174,27 @@ test('the advance instalment comes off every month and the balance follows', () 
   assert.equal(p.netPay, 20000 - 1800 - 113 - 2000);
   // The last instalment is only what is still owed.
   assert.equal(oct({ advances: [{ id: 'a1', emi: 2000, balance: 500 }] }).advanceDeduction, 500);
+});
+
+test('a skipped month takes no instalment and the last instalment moves a month later', () => {
+  const adv = { id: 'a1', emi: 3000, balance: 9000, skip_months: ['2026-10'] };
+  const p = oct({ advances: [adv] });
+  assert.deepEqual(p.advanceLines, []);
+  assert.deepEqual([p.advanceOpening, p.advanceDeduction, p.advanceBalance, p.advanceSkipped], [9000, 0, 9000, true]);
+  assert.equal(p.shortfall.advance, 0);
+  assert.equal(p.netPay, 20000 - 1800 - 113);
+  assert.equal(raniwalaSlipDetails(p, { emp: {}, settings: null }).advanceSkipped, true);
+  // November is not skipped: the instalment comes off as usual.
+  const nov = calcRaniwalaPay({ gross: 20000, paidDays: 30, monthDays: 30, year: 2026, month: 10, advances: [adv] });
+  assert.equal(nov.advanceDeduction, 3000);
+  assert.equal(nov.advanceSkipped, false);
+  // 9,000 at 3,000 a month from October = Oct, Nov, Dec; October skipped -> January.
+  assert.deepEqual(advanceLastMonth({ emi: 3000, balance: 9000 }, 2026, 9), { year: 2026, month: 11 });
+  assert.deepEqual(advanceLastMonth(adv, 2026, 9), { year: 2027, month: 0 });
+  assert.deepEqual(advanceLastMonth({ ...adv, skip_months: ['2026-10', '2026-12'] }, 2026, 9), { year: 2027, month: 1 });
+  assert.deepEqual(advanceLastMonth({ emi: 2000, balance: 500 }, 2026, 9), { year: 2026, month: 9 });
+  assert.equal(advanceLastMonth({ emi: 2000, balance: 0 }, 2026, 9), null);
+  assert.equal(advanceMonthKey(2026, 9), '2026-10');
 });
 
 test('arrears and incentives add to pay, deduction entries come off, remarks are kept', () => {
@@ -385,4 +438,79 @@ test('Late deduction: on the actual gross where one is set, never more than the 
   const over = oct({ paidDays: 1, lateDays: 5 });
   assert.equal(over.paidDays, 0);
   assert.equal(over.lateDays, 1);
+});
+
+test('retention is taken through the month before probation completes', () => {
+  assert.deepEqual(retentionLastMonth('2027-03-26'), { year: 2027, month: 1 }); // Feb 2027
+  assert.deepEqual(retentionLastMonth('2027-01-15'), { year: 2026, month: 11 }); // Dec 2026
+  assert.equal(retentionLastMonth(null), null);
+  // Oct 2026 through Feb 2027 = 5 payroll months.
+  assert.equal(monthsThrough(2026, 9, retentionLastMonth('2027-03-26')), 5);
+  assert.equal(monthsThrough(2027, 3, retentionLastMonth('2027-03-26')), 0);
+});
+
+test('retention review sorts employees into taken / needs / ended for a month', () => {
+  const r = (percent, probationEnd) => ({ ...retentionFor({ percent, probationEnd, year: 2026, month: 9 }), probationEnd });
+  const emp = { join_date: '2026-03-01' };
+  const at = (retention, extra = {}) => retentionReview({ emp, retention, year: 2026, month: 9, ...extra });
+  assert.equal(at(r(5, '2027-03-26')).group, 'taken');
+  assert.equal(at(r(5, null)).group, 'needs');
+  assert.equal(at(r(5, '2026-10-20')).group, 'ended');
+  // None set: last month's slip had retention -> needs, with that rate.
+  const fromPrev = at(r(0, null), { prev: { amount: 1028, percent: 5 } });
+  assert.deepEqual([fromPrev.group, fromPrev.prevPercent], ['needs', 5]);
+  // None set, still on probation -> needs; probation over -> nothing.
+  assert.equal(at(r(0, '2027-01-01')).group, 'needs');
+  assert.equal(at(r(0, '2026-08-01')), null);
+  // New joiner of this or last month with nothing set -> needs; older -> nothing.
+  assert.equal(retentionReview({ emp: { join_date: '2026-09-23' }, retention: r(0, null), year: 2026, month: 9 }).group, 'needs');
+  assert.equal(retentionReview({ emp: { join_date: '2026-08-31' }, retention: r(0, null), year: 2026, month: 9 }), null);
+  // HR chose None on purpose -> nothing to ask, even on probation.
+  assert.equal(at(r(0, '2027-01-01'), { decided: true }), null);
+  assert.equal(at(r(0, null), { prev: { amount: 1028, percent: 5 }, decided: true }), null);
+  // Joins after the month -> nothing yet. January looks back to December.
+  assert.equal(retentionReview({ emp: { join_date: '2026-11-02' }, retention: r(0, null), year: 2026, month: 9 }), null);
+  assert.equal(retentionReview({ emp: { join_date: '2026-12-10' }, retention: { ...retentionFor({ percent: 0, year: 2027, month: 0 }), probationEnd: null }, year: 2027, month: 0 }).group, 'needs');
+});
+
+test('from October 2026 PF is compulsory for a Basic of 25,000 or less (HR, 12 Nov 2026)', () => {
+  const off = { settings: { pf_applicable: false } };
+  assert.deepEqual([oct(off).pf.employee, oct(off).pf.employer], [1800, 1950]);
+  // Gross 33,332 -> Basic 24,999: compulsory. Gross 33,335 -> Basic 25,001: HR's tick decides.
+  assert.equal(oct({ ...off, gross: 33332 }).pf.employee, 3000);
+  assert.equal(oct({ ...off, gross: 33335 }).pf.employee, 0);
+  // Gross 50,000 is 50% Basic = exactly 25,000: compulsory. Above it the tick decides.
+  assert.equal(oct({ ...off, gross: 50000 }).pf.employee, 3000);
+  assert.equal(oct({ ...off, gross: 50002 }).pf.employee, 0);
+  assert.equal(raniwalaPfMandatory(50000, 2026, 9), true);
+  // Gross 49,000 is 75% Basic = 36,750: not compulsory.
+  assert.equal(raniwalaPfMandatory(49000, 2026, 9), false);
+  assert.equal(raniwalaPfMandatory(60000, 2026, 9), false);
+  // September is before the rule; no gross = no rule.
+  assert.equal(raniwalaPfMandatory(20000, 2026, 8), false);
+  assert.equal(raniwalaPfMandatory(0, 2026, 10), false);
+  assert.equal(raniwalaPfMandatory(18000, 2027, 0), true);
+});
+
+test('ESIC is always on for a Basic below 21,000, no tick switches it off (HR, 12 Nov 2026)', () => {
+  const off = { settings: { esic_applicable: false } };
+  // Basic 15,000: the old tick is ignored, in any month.
+  assert.deepEqual([oct(off).esic.applicable, oct(off).esic.employee, oct(off).esic.employer], [true, 113, 488]);
+  assert.equal(line(oct(off).deductions, 'ESIC (Employee)'), 113);
+  // Gross 27,998 -> Basic 20,999 (ESIC); gross 28,000 -> Basic 21,000 (no ESIC at all).
+  assert.equal(oct({ ...off, gross: 27998 }).esic.applicable, true);
+  assert.equal(oct({ gross: 28000, settings: { esic_applicable: true } }).esic.applicable, false);
+  assert.equal(raniwalaEsicMandatory(27998), true);
+  assert.equal(raniwalaEsicMandatory(28000), false);
+  assert.equal(raniwalaEsicMandatory(0), false);
+});
+
+test('a two-run month: ESIC only in the part whose gross is under the limit', () => {
+  // Two-run September: only part 2 (gross 26,741 -> Basic 20,056) is under the ESIC limit.
+  const p1 = { ...raniwalaPartPay({ gross: 28050, paidDays: 16, monthDays: 30, pfRule: 'old' }), part: 1, label: '1–16 Sep' };
+  const p2 = { ...raniwalaPartPay({ gross: 26741, paidDays: 14, monthDays: 30, pfRule: 'new' }), part: 2, label: '17–30 Sep' };
+  const sept = calcRaniwalaPay({ gross: 26741, monthDays: 30, year: 2026, month: 8, parts: [p1, p2], settings: { esic_applicable: false } });
+  assert.deepEqual([p1.esic.employee, p2.esic.employee], [0, 70]);
+  assert.deepEqual([sept.esic.applicable, sept.esic.employee, sept.esic.employer], [true, 70, 304]);
+  assert.equal(line(sept.deductions, 'ESIC (Employee)'), 70);
 });
