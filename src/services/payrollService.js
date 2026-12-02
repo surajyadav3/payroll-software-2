@@ -223,6 +223,27 @@ export async function setPayrollReleased(payrollId, released, profileId) {
   return { data, error };
 }
 
+/**
+ * Every payroll month of a tenant with whether it is processed and whether it
+ * is finalised (every run of the month released to employees), newest first.
+ * `key` is 'YYYY-MM' (payrolls.month is 1-indexed).
+ */
+export async function fetchPayrollMonthStates(tenantId) {
+  const { data, error } = await supabase
+    .from('payrolls')
+    .select('month, year, released_at')
+    .eq('tenant_id', tenantId);
+  if (error) return { data: [], error };
+  const byKey = new Map();
+  (data || []).forEach((r) => {
+    const key = `${r.year}-${String(r.month).padStart(2, '0')}`;
+    const m = byKey.get(key) || { key, processed: true, finalised: true };
+    if (!r.released_at) m.finalised = false;
+    byKey.set(key, m);
+  });
+  return { data: [...byKey.values()].sort((a, b) => b.key.localeCompare(a.key)), error: null };
+}
+
 /** Delete a payroll run and all its payslips. */
 export async function revertPayroll(payrollId) {
   const { error } = await supabase.rpc('revert_payroll_atomic', { p_payroll_id: payrollId });
@@ -319,6 +340,63 @@ export async function fetchMyPayslip(tenantId, profileId, month, year) {
     .in('payroll_id', payrolls.map(p => p.id))
     .maybeSingle();
   return { data: data || null, error };
+}
+
+/**
+ * Raniwala Factory: the signed-in employee's overtime for a month (0-based),
+ * as HR's Factory OT sheet pays it — apart from the monthly salary
+ * (my_month_ot_pay, migration 20261121_4). `{ hours, hrSet, monthDays,
+ * amounts, perHour, pay }`; `pay`/`perHour` are null until the month's
+ * payslip is released. null when the month has no OT sheet for them.
+ */
+export async function fetchMyMonthOtPay(year, month) {
+  const { data, error } = await supabase.rpc('my_month_ot_pay', { p_year: year, p_month: month + 1 });
+  if (error || !data) return null;
+  return {
+    hours: Number(data.hours) || 0,
+    hrSet: !!data.hr_set,
+    monthDays: Number(data.month_days) || 0,
+    amounts: !!data.amounts,
+    perHour: data.per_hour == null ? null : Number(data.per_hour),
+    pay: data.pay == null ? null : Number(data.pay),
+    releasedAt: data.released_at || null,
+  };
+}
+
+/**
+ * HR: the Factory OT released to employees for a month (0-based), as
+ * `{ [profileId]: { hours, perHour, pay } }` plus when — empty until HR
+ * releases it (ot_payments, migration 20261121_5).
+ */
+export async function fetchReleasedOt(tenantId, year, month) {
+  const { data, error } = await supabase
+    .from('ot_payments')
+    .select('profile_id, hours, per_hour, pay, released_at')
+    .eq('tenant_id', tenantId)
+    .eq('year', year)
+    .eq('month', month + 1);
+  if (error) return { data: null, error };
+  const byId = {};
+  let releasedAt = null;
+  for (const r of data || []) {
+    byId[r.profile_id] = { hours: Number(r.hours), perHour: Number(r.per_hour), pay: Number(r.pay) };
+    if (!releasedAt || r.released_at > releasedAt) releasedAt = r.released_at;
+  }
+  return { data: { byId, releasedAt, count: (data || []).length }, error: null };
+}
+
+/** HR: release the month's Factory OT sheet to employees (replaces any earlier release). */
+export async function releaseOt(year, month, monthDays, lines) {
+  const { data, error } = await supabase.rpc('release_ot_payments', {
+    p_year: year, p_month: month + 1, p_month_days: monthDays, p_rows: lines,
+  });
+  return { data, error };
+}
+
+/** HR: take the month's released OT back — employees stop seeing it. */
+export async function holdOt(year, month) {
+  const { data, error } = await supabase.rpc('hold_ot_payments', { p_year: year, p_month: month + 1 });
+  return { data, error };
 }
 
 /** Fetch all payslips across every payroll run for a tenant — used for master report. */

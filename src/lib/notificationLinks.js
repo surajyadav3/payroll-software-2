@@ -27,14 +27,21 @@ const LINKS = {
   messages:                { admin: '/work/chat', manager: '/work/chat', employee: '/work/chat', param: 'c' },
   // Meeting Room (20261105_1): invite / started / notes — related_id is the meeting.
   meetings:                { admin: '/meeting-room', manager: '/meeting-room', employee: '/meeting-room', param: 'id' },
+  // A new joiner submitted their joining form (20261114_1): related_id is the joining record.
+  joining_forms:           { admin: '/joining-forms', param: 'id' },
   recruitment:             { admin: '/recruitment-pipeline', manager: '/recruitment-pipeline', param: 'candidate' },
   // A request an L1 filed was decided (20261024_2): related_id is the employee.
   l1_requests:             { admin: '/l1-employees', manager: '/l1-employees', employee: '/l1-employees', param: 'id' },
 };
 
+// Management (Raniwala owners, 20261126_4) use the manager pages, except
+// where theirs differ: the whole company's attendance is on All Employees,
+// and they read HR's verification list.
+const MANAGEMENT_LINKS = { attendance: '/manager-employees', verification_requests: '/verification-requests' };
+
 export function resolveNotificationLink(linkKey, role, relatedId = null) {
   const entry = LINKS[linkKey];
   if (!entry) return null;
-  const href = entry[role] || ((role === 'hod' || role === 'management') ? entry.manager : null) || entry.employee || null;
+  const href = (role === 'management' && MANAGEMENT_LINKS[linkKey]) || entry[role] ||((role === 'hod' || role === 'management') ? entry.manager : null) || entry.employee || null;
   return href && entry.param && relatedId ? `${href}?${entry.param}=${relatedId}` : href;
 }

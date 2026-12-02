@@ -8,7 +8,7 @@ const openPanels = [];
 // Every "popup" in the app renders through here as a slide-over panel on the
 // right edge — the same pattern as the Messages / Work drawers — so the page
 // behind stays in view while a form is filled.
-export default function Modal({ show, onClose, title, width, children, footer, fullScreen = false }) {
+export default function Modal({ show, onClose, title, width, children, footer, fullScreen = false, className = '' }) {
   // Once the user has touched any field, a stray/accidental click on the
   // backdrop (easy to rack up while filling a long form — adding an employee,
   // posting a job, scheduling a meeting) must never discard their in-progress
@@ -60,7 +60,7 @@ export default function Modal({ show, onClose, title, width, children, footer, f
         role="dialog"
         aria-modal={show ? 'true' : undefined}
         aria-label={typeof title === 'string' ? title : undefined}
-        className={`modal ${fullScreen ? 'modal-fullscreen' : ''}`}
+        className={`modal ${fullScreen ? 'modal-fullscreen' : ''} ${className}`}
         style={!fullScreen && width ? { width } : undefined}
         onClick={(e) => e.stopPropagation()}
         onChangeCapture={() => setInteracted(true)}

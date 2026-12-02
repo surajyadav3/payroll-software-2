@@ -7,11 +7,13 @@ import { useBulkApproval } from '@/hooks/useBulkApproval';
 import { useAuth } from '@/context/AuthContext';
 import { useRequestOutletScope } from '@/context/OutletViewContext';
 import { listAllWfhRequests, approveWfhRequest, rejectWfhRequest } from '@/services/wfhService';
-import { fmt, getInitials, getAvatarColor, fullName, scopedToOutlet, matchesSearch } from '@/lib/helpers';
+import { fmt, getInitials, getAvatarColor, fullName, scopedToOutlet, matchesSearch, isViewOnlyReviewer } from '@/lib/helpers';
 import { exportRequestSheet, fmtExportDateTime } from '@/lib/requestExport';
 
 export default function WFHRequestsPage() {
   const { profile, tenant } = useAuth();
+  // Management sees every request but never decides one (HR does).
+  const viewOnly = isViewOnlyReviewer(profile);
   const outletProfileIds = useRequestOutletScope();
 
   const [requests, setRequests] = useState([]);
@@ -70,7 +72,7 @@ export default function WFHRequestsPage() {
   const bulk = useBulkApproval({
     rows: filtered,
     loading,
-    canAct: (req) => req.status === 'Pending',
+    canAct: (req) => !viewOnly && req.status === 'Pending',
     noun: 'WFH request',
     onDone: fetchRequests,
     decide: (req, approve) => (approve ? approveWfhRequest : rejectWfhRequest)(req.id, profile.id),
@@ -243,7 +245,10 @@ export default function WFHRequestsPage() {
                       </td>
 
                       <td>
-                        {req.status === 'Pending' && (
+                        {req.status === 'Pending' && viewOnly && (
+                          <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>Awaiting decision</span>
+                        )}
+                        {req.status === 'Pending' && !viewOnly && (
                           <div style={{ display: 'flex', gap: 4 }}>
                             <button
                               className="btn btn-sm btn-success"

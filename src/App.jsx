@@ -51,6 +51,7 @@ import OneOnOnesPage from './pages/dashboard/OneOnOnesPage';
 import TaxSlabsPage from './pages/dashboard/TaxSlabsPage';
 import PfDifferencePage from './pages/dashboard/PfDifferencePage';
 import IncrementListPage from './pages/dashboard/IncrementListPage';
+import IncentivePage from './pages/dashboard/IncentivePage';
 import SalaryAdditionsPage from './pages/dashboard/SalaryAdditionsPage';
 import LeaveTypesPage from './pages/dashboard/LeaveTypesPage';
 import LeaveBalancesPage from './pages/dashboard/LeaveBalancesPage';
@@ -58,12 +59,15 @@ import ShiftAssignmentsPage from './pages/dashboard/ShiftAssignmentsPage';
 import GrievancePage from './pages/dashboard/GrievancePage';
 import HeadcountRequestsPage from './pages/dashboard/HeadcountRequestsPage';
 import RecruitmentPipelinePage from './pages/dashboard/RecruitmentPipelinePage';
+import AtsScreeningPage from './pages/dashboard/AtsScreeningPage';
 import InterviewsPage from './pages/dashboard/InterviewsPage';
 import OfferLettersPage from './pages/dashboard/OfferLettersPage';
 import TrainingPage from './pages/dashboard/TrainingPage';
 import MyTrainingPage from './pages/employee/MyTrainingPage';
 import OnboardingPage from './pages/dashboard/OnboardingPage';
 import MyOnboardingPage from './pages/employee/MyOnboardingPage';
+import JoiningFormsPage from './pages/dashboard/JoiningFormsPage';
+import JoiningFormPage from './pages/JoiningFormPage';
 import OffboardingPage from './pages/dashboard/OffboardingPage';
 import MyOffboardingPage from './pages/employee/MyOffboardingPage';
 import AssetsPage from './pages/dashboard/AssetsPage';
@@ -77,6 +81,7 @@ import ExpenseClaimsPage from './pages/dashboard/ExpenseClaimsPage';
 import TravelRequestsPage from './pages/dashboard/TravelRequestsPage';
 import ApprovalChainsPage from './pages/dashboard/ApprovalChainsPage';
 import OrgHierarchyPage from './pages/dashboard/OrgHierarchyPage';
+import FinancialSummaryPage from './pages/dashboard/FinancialSummaryPage';
 
 import ManagerDashboardPage from './pages/dashboard/ManagerDashboardPage';
 import MyTeamPage from './pages/dashboard/MyTeamPage';
@@ -108,6 +113,10 @@ function ManagerTeamPage() {
 // Everyone with an employee record uses Work, Messages and Performance (the platform console
 // account — superadmin — has no company, so it has none of them).
 const WORK_ROLES = ['employee', 'admin', 'manager', 'hod', 'management'];
+
+// Personal self-service pages (own attendance, leave, payslips, ...). Management
+// (Raniwala owners) only review the company, so they have none of these.
+const SELF_ROLES = ['employee', 'admin', 'manager', 'hod'];
 
 // Old links such as /tasks?task=<id> keep working: same query, new address.
 function RedirectKeepingQuery({ to }) {
@@ -169,6 +178,8 @@ export default function App() {
       <Route path="/" element={<HomePage />} />
       <Route path="/privacy" element={<PrivacyPolicyPage />} />
       <Route path="/careers/:slug" element={<CareersPage />} />
+      {/* Public joining form (no login): the link HR sends a new joiner from Joining Forms. */}
+      <Route path="/join/:token" element={<JoiningFormPage />} />
       <Route path="/erp" element={<ErpPage />} />
 
       <Route element={<AuthLayout />}>
@@ -190,6 +201,7 @@ export default function App() {
         <Route path="/tax-slabs" element={<PrivateRoute payroll allowedRoles={['admin', 'superadmin']} featureKey="tax_slabs"><TaxSlabsPage /></PrivateRoute>} />
         <Route path="/pf-difference" element={<PrivateRoute payroll allowedRoles={['admin', 'superadmin']} featureKey="run_payroll"><PfDifferencePage /></PrivateRoute>} />
         <Route path="/increments" element={<PrivateRoute payroll allowedRoles={['admin', 'superadmin']} featureKey="run_payroll"><IncrementListPage /></PrivateRoute>} />
+        <Route path="/incentives" element={<PrivateRoute payroll allowedRoles={['admin', 'superadmin']} featureKey="run_payroll"><IncentivePage /></PrivateRoute>} />
         <Route path="/salary-additions" element={<PrivateRoute payroll allowedRoles={['admin', 'superadmin']} featureKey="salary_additions"><SalaryAdditionsPage /></PrivateRoute>} />
         <Route path="/leaves" element={<PrivateRoute allowedRoles={['admin', 'superadmin']} featureKey="leave_requests"><LeavesPage /></PrivateRoute>} />
         <Route path="/leave-types" element={<PrivateRoute settings allowedRoles={['admin', 'superadmin']} featureKey="leave_setup"><LeaveTypesPage /></PrivateRoute>} />
@@ -206,10 +218,12 @@ export default function App() {
         <Route path="/punch-approvals" element={<PrivateRoute allowedRoles={['admin', 'superadmin']} featureKey="attendance"><PunchApprovalsPage /></PrivateRoute>} />
         <Route path="/regularize" element={<PrivateRoute allowedRoles={['admin', 'superadmin']} featureKey="regularize_attendance"><RegularizeAttendancePage /></PrivateRoute>} />
         <Route path="/wfh-requests" element={<PrivateRoute allowedRoles={['admin', 'superadmin']} featureKey="wfh_requests"><WFHRequestsPage /></PrivateRoute>} />
-        <Route path="/verification-requests" element={<PrivateRoute allowedRoles={['admin', 'superadmin']} featureKey="profile_verification"><VerificationRequestsPage /></PrivateRoute>} />
+        <Route path="/verification-requests" element={<PrivateRoute allowedRoles={['admin', 'superadmin', 'management']} featureKey="profile_verification"><VerificationRequestsPage /></PrivateRoute>} />
         <Route path="/group-dashboard" element={<PrivateRoute payroll allowedRoles={['admin', 'superadmin']} featureKey="outlets_multi_branch"><GroupDashboardPage /></PrivateRoute>} />
         <Route path="/outlets" element={<PrivateRoute allowedRoles={['admin', 'superadmin']} featureKey="outlets_multi_branch"><OutletsOverviewPage /></PrivateRoute>} />
         <Route path="/outlets/combined" element={<PrivateRoute allowedRoles={['admin', 'superadmin']} featureKey="outlets_multi_branch"><CombinedOutletDashboardPage /></PrivateRoute>} />
+        {/* Payroll paid by month / sector / department / outlet — Management reviews it, HR sees it too. */}
+        <Route path="/financial-summary" element={<PrivateRoute payroll allowedRoles={['management', 'admin', 'superadmin']} featureKey="run_payroll"><FinancialSummaryPage /></PrivateRoute>} />
         <Route path="/helpdesk" element={<PrivateRoute allowedRoles={['admin']} featureKey="helpdesk"><HelpdeskPage /></PrivateRoute>} />
 
         {/* Manager Routes */}
@@ -239,17 +253,17 @@ export default function App() {
 
         {/* Employee Routes */}
         <Route path="/home" element={<PrivateRoute allowedRoles={['employee', 'admin', 'manager', 'hod', 'management']}><HomePageTab /></PrivateRoute>} />
-        <Route path="/me" element={<PrivateRoute allowedRoles={['employee', 'admin', 'manager', 'hod', 'management']}><MePage /></PrivateRoute>} />
-        <Route path="/my-dashboard" element={<PrivateRoute allowedRoles={['employee', 'admin', 'manager', 'hod', 'management']}><EmployeeDashboard /></PrivateRoute>} />
-        <Route path="/my-attendance" element={<PrivateRoute allowedRoles={['employee', 'admin', 'manager', 'hod', 'management']} featureKey="attendance"><MyAttendancePage /></PrivateRoute>} />
-        <Route path="/my-leaves" element={<PrivateRoute allowedRoles={['employee', 'admin', 'manager', 'hod', 'management']} featureKey="leave_requests"><MyLeavesPage /></PrivateRoute>} />
-        <Route path="/my-special-requests" element={<PrivateRoute allowedRoles={['employee', 'admin', 'manager', 'hod', 'management']} featureKey="special_requests"><MySpecialRequestsPage /></PrivateRoute>} />
-        <Route path="/my-regularize" element={<PrivateRoute allowedRoles={['employee', 'admin', 'manager', 'hod', 'management']} featureKey="regularize_attendance"><MyRegularizeRequestsPage /></PrivateRoute>} />
+        <Route path="/me" element={<PrivateRoute allowedRoles={SELF_ROLES}><MePage /></PrivateRoute>} />
+        <Route path="/my-dashboard" element={<PrivateRoute allowedRoles={SELF_ROLES}><EmployeeDashboard /></PrivateRoute>} />
+        <Route path="/my-attendance" element={<PrivateRoute allowedRoles={SELF_ROLES} featureKey="attendance"><MyAttendancePage /></PrivateRoute>} />
+        <Route path="/my-leaves" element={<PrivateRoute allowedRoles={SELF_ROLES} featureKey="leave_requests"><MyLeavesPage /></PrivateRoute>} />
+        <Route path="/my-special-requests" element={<PrivateRoute allowedRoles={SELF_ROLES} featureKey="special_requests"><MySpecialRequestsPage /></PrivateRoute>} />
+        <Route path="/my-regularize" element={<PrivateRoute allowedRoles={SELF_ROLES} featureKey="regularize_attendance"><MyRegularizeRequestsPage /></PrivateRoute>} />
         {/* L1 SPOC: the people HR put in this user's care (empty list for everyone else). */}
         <Route path="/l1-employees" element={<PrivateRoute allowedRoles={['employee', 'admin', 'manager', 'hod', 'management']}><L1EmployeesPage /></PrivateRoute>} />
-        <Route path="/my-wfh" element={<PrivateRoute allowedRoles={['employee', 'admin', 'manager', 'hod', 'management']} featureKey="wfh_requests"><MyWfhRequestsPage /></PrivateRoute>} />
-        <Route path="/my-payslips" element={<PrivateRoute payroll allowedRoles={['employee', 'admin', 'manager', 'hod', 'management']} featureKey="payslips"><MyPayslipsPage /></PrivateRoute>} />
-        <Route path="/my-tax-declaration" element={<PrivateRoute payroll allowedRoles={['employee', 'admin', 'manager', 'hod', 'management']} featureKey="tax_declaration"><TaxDeclarationPage /></PrivateRoute>} />
+        <Route path="/my-wfh" element={<PrivateRoute allowedRoles={SELF_ROLES} featureKey="wfh_requests"><MyWfhRequestsPage /></PrivateRoute>} />
+        <Route path="/my-payslips" element={<PrivateRoute payroll allowedRoles={SELF_ROLES} featureKey="payslips"><MyPayslipsPage /></PrivateRoute>} />
+        <Route path="/my-tax-declaration" element={<PrivateRoute payroll allowedRoles={SELF_ROLES} featureKey="tax_declaration"><TaxDeclarationPage /></PrivateRoute>} />
 
         {/* Notifications: core, available to every role, never feature-gated */}
         <Route path="/notifications" element={<PrivateRoute allowedRoles={['employee', 'admin', 'manager', 'hod', 'management', 'superadmin']}><NotificationsPage /></PrivateRoute>} />
@@ -265,6 +279,7 @@ export default function App() {
         <Route path="/refer" element={<PrivateRoute allowedRoles={['employee', 'admin', 'manager', 'hod', 'management', 'superadmin']} featureKey="refer"><ReferPage /></PrivateRoute>} />
         <Route path="/headcount-requests" element={<PrivateRoute allowedRoles={['admin', 'manager', 'superadmin']} featureKey="headcount_requests"><HeadcountRequestsPage /></PrivateRoute>} />
         <Route path="/recruitment-pipeline" element={<PrivateRoute allowedRoles={['admin', 'manager', 'superadmin']} featureKey="recruitment_pipeline"><RecruitmentPipelinePage /></PrivateRoute>} />
+        <Route path="/resume-screening" element={<PrivateRoute allowedRoles={['admin', 'manager', 'superadmin']} featureKey="ats_screening"><AtsScreeningPage /></PrivateRoute>} />
         {/* Interviews: admin/manager schedule; any employee can be assigned as interviewer and needs "My Interviews" */}
         <Route path="/interviews" element={<PrivateRoute allowedRoles={['employee', 'admin', 'manager', 'hod', 'management', 'superadmin']} featureKey="interviews"><InterviewsPage /></PrivateRoute>} />
         <Route path="/offer-letters" element={<PrivateRoute allowedRoles={['admin', 'manager', 'superadmin']} featureKey="offer_letters"><OfferLettersPage /></PrivateRoute>} />
@@ -273,6 +288,7 @@ export default function App() {
 
         {/* Onboarding / Offboarding: admin manages checklists and processes; employees see and act on their own via My Onboarding / My Offboarding */}
         <Route path="/onboarding" element={<PrivateRoute allowedRoles={['admin', 'superadmin']} featureKey="onboarding"><OnboardingPage /></PrivateRoute>} />
+        <Route path="/joining-forms" element={<PrivateRoute allowedRoles={['admin', 'superadmin']} featureKey="joining_forms"><JoiningFormsPage /></PrivateRoute>} />
         <Route path="/my-onboarding" element={<PrivateRoute allowedRoles={['employee', 'admin', 'manager', 'hod', 'management', 'superadmin']} featureKey="onboarding"><MyOnboardingPage /></PrivateRoute>} />
         <Route path="/offboarding" element={<PrivateRoute allowedRoles={['admin', 'superadmin']} featureKey="offboarding"><OffboardingPage /></PrivateRoute>} />
         <Route path="/my-offboarding" element={<PrivateRoute allowedRoles={['employee', 'admin', 'manager', 'hod', 'management', 'superadmin']} featureKey="offboarding"><MyOffboardingPage /></PrivateRoute>} />

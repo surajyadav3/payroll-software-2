@@ -942,6 +942,11 @@ tr:hover td {
   width: min(1180px, 96vw);
 }
 
+/* Wide sheets (Salary Sheet review): nearly the whole screen. */
+.modal-fullscreen.modal-wide {
+  width: min(1800px, 98vw);
+}
+
 .modal-header {
   flex-shrink: 0;
   display: flex;

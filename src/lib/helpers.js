@@ -686,15 +686,24 @@ export function calcOtPay(ctc, shiftHours, payableHours) {
 // On the employee's weekly off (`offDay`, their own outlet's — Delhi is off
 // Monday) there is no shift: every hour worked is extra, so 6h on a Sunday
 // at the Factory pays the 5h+ slab.
+// Half-day leave kept on the day (`halfLeave` = attendance.half_leave_work,
+// set by the DB for the Factory from 1 Nov 2026, 20261128_6): only the other
+// half (4h 15m) is the day's work, every hour past it is extra — 9.95 h on a
+// first-half leave day is 5.7 h extra. Not when HR gave the half day back.
+// `afterShift` (attendance.after_shift_hours, 20261202_3): on a half-day leave
+// day, kept or given back, the hours punched after the shift end — the extra
+// is never less (532, 25 Nov: in 13:15, out 23:34, half day given back ->
+// 5.57 h after 18:00, the 8h slab).
 export const RANIWALA_DAY_HOURS = 8.5;
 
-export function raniwalaExtraHours(totalHours, offDay = false) {
+export function raniwalaExtraHours(totalHours, offDay = false, halfLeave = false, afterShift = 0) {
   const h = Number(totalHours) || 0;
-  return offDay ? Math.max(0, h) : Math.max(0, h - RANIWALA_DAY_HOURS);
+  if (offDay) return Math.max(0, h);
+  return Math.max(0, h - (halfLeave ? RANIWALA_DAY_HOURS / 2 : RANIWALA_DAY_HOURS), Number(afterShift) || 0);
 }
 
-export function raniwalaPayableOtHours(totalHours, offDay = false) {
-  const extra = raniwalaExtraHours(totalHours, offDay);
+export function raniwalaPayableOtHours(totalHours, offDay = false, halfLeave = false, afterShift = 0) {
+  const extra = raniwalaExtraHours(totalHours, offDay, halfLeave, afterShift);
   if (extra >= 5) return 8;
   if (extra >= 3) return 3;
   if (extra >= 2) return 2;
@@ -773,10 +782,25 @@ export const isRaniwalaTenant = (tenant) => /raniwala/i.test(tenant?.company_nam
 // no salary, no payroll run line and no salary-sheet row (user, 31 Oct 2026).
 export const isRaniwalaHrLogin = (emp) => emp?.role === 'admin' && !String(emp?.employee_id || '').trim();
 
+// Raniwala logins that are not paid through payroll: the HR logins and the
+// Management (owners') logins, role 'management' (20261126_3; user, 26 Nov
+// 2026: "remove these 2 accounts from payroll"). Never in Run Payroll, the
+// salary sheet, arrears, incentives, advances or the setup check.
+export const isRaniwalaNonPayrollLogin = (emp) => isRaniwalaHrLogin(emp) || isManagementLogin(emp);
+
+// Management (owners') logins: not staff on the attendance or payroll side —
+// never listed in Attendance, the Employee Calendar, the Master Report, Low
+// Attendance, Run Payroll or the salary sheet (user, 30 Nov 2026).
+export function isManagementLogin(emp) { return emp?.role === 'management'; }
+
 // An HR login without payroll (profiles.hr_support, migration
 // 20261012_1_hr_support_account): the HR portal minus Payroll. RLS also
 // hides every payroll table from it.
 export const isHrSupport = (profile) => profile?.role === 'admin' && profile?.hr_support === true;
+
+// Management (Raniwala owners, 20261126_4) review every HR record but never
+// decide or edit one: request pages show them the data with no action buttons.
+export const isViewOnlyReviewer = (profile) => profile?.role === 'management';
 
 // Polishes free-text fields (name, designation, department, division, manager,
 // location) for exported sheets — data entered in all-caps or all-lowercase
@@ -785,6 +809,25 @@ export const toTitleCase = (s) =>
   (s || '').toLowerCase().replace(/(^|[\s'-])\p{L}/gu, (c) => c.toUpperCase());
 
 const WEEKDAY_NAMES = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
+export const WEEKDAY_LABELS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+
+/**
+ * profiles.weekly_holiday → weekday numbers (0=Sun…6=Sat), sorted. It holds
+ * one day ('Sunday'), several ('Saturday, Sunday') or 'Flexible' / blank (→ []).
+ * Same parse as the DB's weekly_holiday_days().
+ */
+export function parseWeeklyHoliday(text) {
+  const days = String(text || '').split(/[^A-Za-z]+/)
+    .map((tok) => WEEKDAY_NAMES.findIndex((n) => tok.length >= 3 && n.startsWith(tok.slice(0, 3).toLowerCase())))
+    .filter((d) => d >= 0);
+  return [...new Set(days)].sort((a, b) => a - b);
+}
+
+/** Weekday numbers → the profiles.weekly_holiday text, Monday first: [0, 6] → 'Saturday, Sunday'. */
+export function formatWeeklyHoliday(days) {
+  return [...new Set(days)].sort((a, b) => ((a + 6) % 7) - ((b + 6) % 7))
+    .map((d) => WEEKDAY_LABELS[d]).filter(Boolean).join(', ');
+}
 
 /**
  * Returns the effective weekly off weekdays as an array (0=Sun…6=Sat).
@@ -792,15 +835,16 @@ const WEEKDAY_NAMES = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', '
  * setting entirely — e.g. Raniwala's Delhi outlet is off Monday while Office
  * and Factory are off Sunday. Falls back to the tenant's `weekly_off_days`,
  * then the legacy single `weekly_off_day` column, then Sunday-only.
- * An outlet with `weekly_off_per_employee` (Raniwala Gurgaon) uses each
- * employee's own Weekly Holiday from their profile first; "Flexible" or
- * blank falls back as above. Same order as the DB's employee_weekly_off_days().
+ * The employee's own Weekly Holiday (profile) comes first in an outlet with
+ * `weekly_off_per_employee` (Raniwala Gurgaon), and anywhere when it has two
+ * or more days (a two-day weekly off, 20261126_1) — a single 'Sunday' is
+ * everyone's default, so elsewhere one day follows the outlet / company.
+ * "Flexible" or blank falls back as above. Same order as the DB's
+ * employee_weekly_off_days().
  */
 export function getTenantWeeklyOffDays(tenant, outlet = null, employee = null) {
-  if (outlet?.weekly_off_per_employee) {
-    const day = WEEKDAY_NAMES.indexOf(String(employee?.weekly_holiday || '').trim().toLowerCase());
-    if (day >= 0) return [day];
-  }
+  const own = parseWeeklyHoliday(employee?.weekly_holiday);
+  if (own.length >= 2 || (outlet?.weekly_off_per_employee && own.length > 0)) return own;
   if (Array.isArray(outlet?.weekly_off_days) && outlet.weekly_off_days.length > 0) {
     return outlet.weekly_off_days;
   }
@@ -815,9 +859,7 @@ export function getTenantWeeklyOffDays(tenant, outlet = null, employee = null) {
 
 /** The employee's weekly off day name(s), e.g. 'Monday' or 'Saturday, Sunday'. */
 export function weeklyOffLabel(tenant, outlet = null, employee = null) {
-  return getTenantWeeklyOffDays(tenant, outlet, employee)
-    .map((d) => WEEKDAY_NAMES[d]).filter(Boolean)
-    .map((n) => n[0].toUpperCase() + n.slice(1)).join(', ');
+  return formatWeeklyHoliday(getTenantWeeklyOffDays(tenant, outlet, employee));
 }
 
 /** True if `date` falls on one of the effective (employee ?? outlet ?? tenant) weekly off days. */

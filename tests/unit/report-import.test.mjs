@@ -82,8 +82,8 @@ test('details sheet: changed fields only, case ignored, conflicts and wrong name
   assert.match(a.errors[0], /different values/);
   const b = plan.rows.find((r) => r.emp.id === 'b');
   assert.equal(b.nameMismatch, 'Ramesh Kumar');
-  assert.deepEqual(b.items.map((i) => i.field.key), ['designation']);
-  assert.match(b.errors[0], /My Profile/); // gender: no details row
+  // No My Profile row yet: HR's gender is still saved (hr_save_profile_details creates it).
+  assert.deepEqual(b.items.map((i) => i.field.key).sort(), ['designation', 'gender']);
 });
 
 test('HR Support never gets payroll fields; non-private tenant puts CTC on the profile', () => {
@@ -121,4 +121,15 @@ test('snapshot sheets are never imported; Raniwala probation 0 = the standard 6 
   const c = plan.rows.find((r) => r.emp.id === 'c');
   assert.match(c.errors[0], /at least 6 months/);
   assert.ok(!plan.rows.some((r) => r.emp.id === 'a'));
+});
+
+test('Employee Details leaver rows (Left / Inactive) are not imported; serving notice is', () => {
+  const { records } = readSheets([{ name: 'Employee Details', rows: [
+    ['Employee Code', 'Employee Name', 'Department', 'Employee Status', 'Exit Date', 'Last Working Day'],
+    ['71', 'SHREEJA', 'SALES', 'Active', '', ''],
+    ['286', 'SEEMA', 'ACCOUNTS', 'Serving Notice', '2026-12-15', '2026-12-15'],
+    ['500', 'GONE', 'SALES', 'Left', '2026-10-31', '2026-10-31'],
+    ['501', 'HAND', 'SALES', 'Inactive (no offboarding)', '2026-09-02', '2026-09-02'],
+  ] }]);
+  assert.deepEqual(Object.keys(records).sort(), ['286', '71']);
 });

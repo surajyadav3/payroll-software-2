@@ -5,9 +5,9 @@ import { useAuth } from '@/context/AuthContext';
 import { useOutletView } from '@/context/OutletViewContext';
 import { fetchPayslipsByMonth } from '@/services/payrollService';
 import { listActiveEmployees } from '@/services/employeeService';
-import { withSalaries } from '@/services/employeeSalaryService';
+import { withSalariesAsOf } from '@/services/employeeSalaryService';
 import { fetchLeaveBalancesAsOf } from '@/services/leaveLedgerService';
-import { monthEndDate, parseBreakdown } from '@/lib/raniwalaPayroll';
+import { monthEndDate, parseBreakdown, raniwalaShownCtc, raniwalaFallbackIncrement } from '@/lib/raniwalaPayroll';
 import { fmt, monthLabel, escapeHtml, fullName, scopedToOutlet } from '@/lib/helpers';
 import { raniwalaPayslipHtml } from '@/lib/raniwalaPayslipHtml';
 import RaniwalaPayslip from '@/components/payroll/RaniwalaPayslip';
@@ -29,8 +29,10 @@ export default function PayslipsPage() {
     try {
       const [slipsRes, empsRes] = await Promise.all([
         fetchPayslipsByMonth(tenant.id, month, year),
-        // Salaries ride along for the CTC on a Raniwala slip (salary-private tenants only).
-        listActiveEmployees(tenant.id).then((res) => withSalaries(tenant, res)),
+        // Salaries ride along for the CTC on a Raniwala slip (salary-private
+        // tenants only) — the CTC of that month, not today's, for a slip
+        // that has none stored on it.
+        listActiveEmployees(tenant.id).then((res) => withSalariesAsOf(tenant, res, monthEndDate(year, month))),
       ]);
       const slips = scopedToOutlet(slipsRes.data, outletProfileIds);
       setPayslips(slips);
@@ -52,7 +54,11 @@ export default function PayslipsPage() {
     setMonth(m); setYear(y);
   };
 
-  const ctcOf = (slip) => employees.find((x) => x.id === slip.profile_id)?.salary_ctc;
+  // Sept/Oct 2026: no PF and no ESIC on the slip = CTC is the gross (raniwalaShownCtc).
+  const empOf = (slip) => employees.find((x) => x.id === slip.profile_id);
+  const ctcOf = (slip) => { const e = empOf(slip); return raniwalaShownCtc(e?.slip_ctc ?? e?.salary_ctc, parseBreakdown(slip).raniwala, year, month); };
+  // A slip processed before increments were stored on it: the month's increment from the history.
+  const incrementOf = (slip) => raniwalaFallbackIncrement(empOf(slip), year, month);
 
   let filtered = payslips;
   if (filterEmp) filtered = filtered.filter((p) => p.profile_id === filterEmp);
@@ -65,7 +71,7 @@ export default function PayslipsPage() {
     if (breakdown.raniwala) {
       // Prints itself once the logos have loaded.
       w.document.write(raniwalaPayslipHtml({
-        slip, breakdown, ctc: ctcOf(slip), leave: leaveMap[slip.profile_id], companyName: tenant?.company_name, monthText: monthLabel(month, year),
+        slip, breakdown, ctc: ctcOf(slip), increment: incrementOf(slip), leave: leaveMap[slip.profile_id], companyName: tenant?.company_name, monthText: monthLabel(month, year),
         assetBase: window.location.origin, autoPrint: true,
       }));
       w.document.close();
@@ -156,7 +162,7 @@ export default function PayslipsPage() {
                 <div className="card" key={slip.id}>
                   <div className="card-body">
                     <RaniwalaPayslip
-                      slip={slip} breakdown={breakdown} ctc={ctcOf(slip)} leave={leaveMap[slip.profile_id]} companyName={tenant?.company_name} monthText={monthLabel(month, year)}
+                      slip={slip} breakdown={breakdown} ctc={ctcOf(slip)} increment={incrementOf(slip)} leave={leaveMap[slip.profile_id]} companyName={tenant?.company_name} monthText={monthLabel(month, year)}
                       action={<button className="btn btn-outline btn-sm" onClick={() => printPayslip(slip)}><i className="fas fa-print" /> Print</button>}
                     />
                   </div>

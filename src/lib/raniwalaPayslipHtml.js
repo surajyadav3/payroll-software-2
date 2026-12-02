@@ -3,7 +3,10 @@
 // raniwalaPayslipHtml in a new window). One model, one stylesheet and one
 // markup (slipBody), so the two never drift apart. Laid out like HR's sample
 // slips (24 Oct 2026): plain black and white boxes that read and print like a
-// standard payslip; the wordmark (public/brand/) is drawn in black.
+// standard payslip; the wordmark (public/brand/) is drawn in black. HR, 23 Nov
+// 2026: Raniwala's emblem sits on top, centred, in its own mauve, and the slip
+// always carries the legal name RANIWALA_BRAND.legalName (not the tenant's
+// display name).
 import { escapeHtml } from './helpers.js';
 import { RANIWALA_LABELS, fmtYmd, raniwalaStructure } from './raniwalaPayroll.js';
 
@@ -11,6 +14,8 @@ export const rupees = (n) => '₹' + Number(n || 0).toLocaleString('en-IN', { ma
 
 export const RANIWALA_BRAND = {
   wordmark: '/brand/raniwala-wordmark.png',
+  emblem: '/brand/raniwala-emblem.png',
+  legalName: 'Raniwala Jewellers Pvt. Ltd.',
 };
 
 const ONES = ['', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine', 'Ten', 'Eleven', 'Twelve',
@@ -72,6 +77,13 @@ function partsActual(parts, r) {
  * (or not readable, e.g. an employee before salary_visible_to_employee) the
  * line is left off.
  *
+ * `increment` (2 Dec 2026): an increment that takes effect in the slip's
+ * month ({ effective, amount, fromCtc, toCtc, ctcAmount }, see
+ * slipSalaryForMonth). The one stored on the slip (breakdown.raniwala.increment,
+ * processed from 2 Dec 2026) wins; a slip processed before that takes the one
+ * passed in. The CTC line then reads "Revised CTC", with the previous CTC and
+ * the increment under it.
+ *
  * `leave` is the employee's leave balance on the last day of the slip's month
  * ({ asOf: 'YYYY-MM-DD', rows: [{ name, days }] }, see
  * fetchLeaveBalancesAsOf); without it the box is left off.
@@ -81,7 +93,7 @@ function partsActual(parts, r) {
  * is 0 or not applicable reads "NA". 29 Oct 2026: the last remarks (net
  * formula, contribution note, retention note) are off the slip too.
  */
-export function raniwalaSlipModel({ slip, breakdown, ctc = null, leave = null }) {
+export function raniwalaSlipModel({ slip, breakdown, ctc = null, increment = null, leave = null }) {
   const r = breakdown.raniwala || {};
   const parts = r.parts || [];
   // Slips processed before fullBasic/fullHra were stored: the same structure again.
@@ -99,6 +111,7 @@ export function raniwalaSlipModel({ slip, breakdown, ctc = null, leave = null })
   }));
   if (slip.advance_deduction > 0) deductions.push({ name: 'Advance', amount: slip.advance_deduction });
   const filledCtc = Number(ctc) > 0 ? Number(ctc) : null;
+  const inc = ('increment' in r ? r.increment : increment) || null;
   return {
     // The two columns of the details box: the employee on the left, code and
     // bank (as frozen on the slip) on the right; UAN only in a month PF is deducted.
@@ -138,8 +151,14 @@ export function raniwalaSlipModel({ slip, breakdown, ctc = null, leave = null })
       esic: r.esicApplicable ? r.esicEmployer : null,
       // Always the CTC HR filled for the employee, never one worked out
       // from the month's earnings (HR, 12 Nov 2026); none filled = no line.
-      ctcLabel: 'CTC',
+      ctcLabel: inc && filledCtc != null ? 'Revised CTC' : 'CTC',
       ctc: filledCtc,
+      increment: inc ? {
+        label: `Increment (w.e.f. ${fmtYmd(inc.effective)})`,
+        fromCtc: Number(inc.fromCtc) > 0 && Number(inc.ctcAmount) > 0 ? Number(inc.fromCtc) : null,
+        // The CTC's rise where both CTCs are on record, else the gross's.
+        amount: Number(inc.ctcAmount) > 0 ? Number(inc.ctcAmount) : Number(inc.amount) || 0,
+      } : null,
     },
     leave: leave?.rows?.length ? { asOf: fmtYmd(leave.asOf), rows: leave.rows } : null,
   };
@@ -150,6 +169,7 @@ export const RANIWALA_SLIP_CSS = `.rw-slip{max-width:780px;margin:0 auto;padding
   -webkit-print-color-adjust:exact;print-color-adjust:exact}
 .rw-slip *{box-sizing:border-box}
 .rw-head{text-align:center;margin-bottom:16px}
+.rw-emblem{display:block;height:72px;width:auto;margin:0 auto 10px}
 .rw-logo{display:block;height:28px;width:auto;margin:0 auto 6px;filter:brightness(0)}
 .rw-co{font-size:17px;font-weight:700}
 .rw-title{margin-top:12px;font-size:15px;font-weight:700}
@@ -216,7 +236,7 @@ export const RANIWALA_SLIP_CSS = `.rw-slip{max-width:780px;margin:0 auto;padding
  * The slip's markup, shared by the screen and the printable page. Every value
  * is escaped; `show` formats an amount (the screen masks it until revealed).
  */
-function slipBody(m, { companyName, monthText, logoSrc, show = rupees, mask = false }) {
+function slipBody(m, { monthText, assetBase = '', show = rupees, mask = false }) {
   const e = escapeHtml;
   const kv = (rows) => `<table class="rw-kv">${rows.map((i) => `<tr><td>${e(i.label)}</td><td>${i.money ? show(i.value) : e(i.value)}</td></tr>`).join('')}</table>`;
   // PF, ESIC and Adj: the amount, or NA when it is 0 or does not apply.
@@ -229,8 +249,9 @@ function slipBody(m, { companyName, monthText, logoSrc, show = rupees, mask = fa
   const cols = (n) => `<colgroup><col>${'<col class="rw-n">'.repeat(n)}</colgroup>`;
   const c = m.contribution;
   return `<div class="rw-head">
-      <img class="rw-logo" src="${e(logoSrc)}" alt="Raniwala 1881">
-      <div class="rw-co">${e(companyName || 'Raniwala Jewellers')}</div>
+      <img class="rw-emblem" src="${e(assetBase + RANIWALA_BRAND.emblem)}" alt="">
+      <img class="rw-logo" src="${e(assetBase + RANIWALA_BRAND.wordmark)}" alt="Raniwala 1881">
+      <div class="rw-co">${e(RANIWALA_BRAND.legalName)}</div>
       <div class="rw-title">Payslip for the month of ${e(monthText)}</div>
     </div>
     <div class="rw-box"><div class="rw-sec">Employee Pay Summary</div><div class="rw-two"><div>${kv(m.left)}</div><div>${kv(m.right)}</div></div></div>
@@ -261,7 +282,9 @@ function slipBody(m, { companyName, monthText, logoSrc, show = rupees, mask = fa
       <div class="rw-box"><div class="rw-th"><span>Contribution</span><span>Amount</span></div>
         ${row(c.pfLabel, na(c.pf))}
         ${row(c.esicLabel, na(c.esic, c.esic != null))}
-        ${c.ctc == null ? '' : row(c.ctcLabel, show(c.ctc))}</div>
+        ${c.ctc == null ? '' : row(c.ctcLabel, show(c.ctc))}
+        ${c.increment?.fromCtc == null ? '' : row('Previous CTC', show(c.increment.fromCtc))}
+        ${c.increment && c.increment.amount > 0 ? row(c.increment.label, show(c.increment.amount)) : ''}</div>
     </div>
     <div class="rw-foot"><div>This is a computer-generated payslip and does not require a signature.</div><div>Generated on CrewCore HRMS</div></div>`;
 }
@@ -269,9 +292,9 @@ function slipBody(m, { companyName, monthText, logoSrc, show = rupees, mask = fa
 const MASKED = '<span class="rw-mask">₹ ••••••</span>';
 
 /** The slip for the screen; `mask` hides every amount (My Payslips, until revealed). */
-export function raniwalaSlipInnerHtml({ slip, breakdown, ctc = null, leave = null, companyName, monthText, mask = false }) {
-  return slipBody(raniwalaSlipModel({ slip, breakdown, ctc, leave }), {
-    companyName, monthText, logoSrc: RANIWALA_BRAND.wordmark, mask, show: mask ? () => MASKED : rupees,
+export function raniwalaSlipInnerHtml({ slip, breakdown, ctc = null, increment = null, leave = null, monthText, mask = false }) {
+  return slipBody(raniwalaSlipModel({ slip, breakdown, ctc, increment, leave }), {
+    monthText, mask, show: mask ? () => MASKED : rupees,
   });
 }
 
@@ -301,14 +324,14 @@ const FIT_SCRIPT = `(function(){
  * The printable page: the same slip as the screen, on its own, fitted to one
  * A4 page whatever the slip holds.
  */
-export function raniwalaPayslipHtml({ slip, breakdown, ctc = null, leave = null, companyName, monthText, assetBase = '', autoPrint = false }) {
-  const m = raniwalaSlipModel({ slip, breakdown, ctc, leave });
+export function raniwalaPayslipHtml({ slip, breakdown, ctc = null, increment = null, leave = null, monthText, assetBase = '', autoPrint = false }) {
+  const m = raniwalaSlipModel({ slip, breakdown, ctc, increment, leave });
   const e = escapeHtml;
   return `<!doctype html><html><head><meta charset="utf-8"><title>Payslip · ${e(slip.emp_name)} · ${e(monthText)}</title>
     <style>${RANIWALA_SLIP_CSS}
     @page{size:A4;margin:10mm}html,body{margin:0;padding:0;background:#fff}body{margin:0 auto}
     .rw-slip{max-width:none}</style></head><body>
-    <div class="rw-wrap"><div class="rw-slip">${slipBody(m, { companyName, monthText, logoSrc: assetBase + RANIWALA_BRAND.wordmark })}</div></div>
+    <div class="rw-wrap"><div class="rw-slip">${slipBody(m, { monthText, assetBase })}</div></div>
     <script>${autoPrint ? 'window.__rwAutoPrint=true;' : ''}${FIT_SCRIPT}</script>
     </body></html>`;
 }

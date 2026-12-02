@@ -7,7 +7,7 @@ import { useBulkApproval } from '@/hooks/useBulkApproval';
 import { useAuth } from '@/context/AuthContext';
 import { useRequestOutletScope } from '@/context/OutletViewContext';
 import { listAllSpecialRequests, updateSpecialRequestStatus } from '@/services/specialRequestService';
-import { fmt, fullName, scopedToOutlet, matchesSearch } from '@/lib/helpers';
+import { fmt, fullName, scopedToOutlet, matchesSearch, isViewOnlyReviewer } from '@/lib/helpers';
 import { exportRequestSheet, approverRoleLabel } from '@/lib/requestExport';
 
 const TYPE_BADGE = {
@@ -35,6 +35,8 @@ export default function SpecialRequestsPage() {
   const [acting, setActing] = useState(null); // id of the request currently being approved/rejected
 
   const isManager = profile?.role === 'manager';
+  // Management sees every request but never decides one (HR does).
+  const viewOnly = isViewOnlyReviewer(profile);
 
   const fetchRequests = useCallback(async () => {
     if (!tenant || outletProfileIds === undefined) return;
@@ -81,7 +83,7 @@ export default function SpecialRequestsPage() {
     rows: filtered,
     loading,
     // Same gate as the per-row buttons below.
-    canAct: (req) => req.status === 'Pending' && (!isManager || req.required_approver_role === 'manager'),
+    canAct: (req) => !viewOnly && req.status === 'Pending' && (!isManager || req.required_approver_role === 'manager'),
     onDone: fetchRequests,
     decide: (req, approve) => updateSpecialRequestStatus(req.id, approve ? 'Approved' : 'Rejected', profile.id, profile.role),
   });
@@ -265,7 +267,7 @@ export default function SpecialRequestsPage() {
                     )}
                   </td>
                   <td>
-                    {req.status === 'Pending' && (!isManager || req.required_approver_role === 'manager') && (
+                    {!viewOnly && req.status === 'Pending' && (!isManager || req.required_approver_role === 'manager') && (
                       <div className="flex gap-1">
                         <button
                           className="btn btn-sm btn-success"
@@ -291,7 +293,7 @@ export default function SpecialRequestsPage() {
                         </button>
                       </div>
                     )}
-                    {req.status === 'Pending' && isManager && req.required_approver_role !== 'manager' && (
+                    {req.status === 'Pending' && (viewOnly || (isManager && req.required_approver_role !== 'manager')) && (
                       <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>
                         Awaiting {req.required_approver_role === 'admin' ? 'HR' : req.required_approver_role}
                       </div>

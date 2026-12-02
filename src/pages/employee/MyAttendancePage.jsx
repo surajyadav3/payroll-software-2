@@ -11,9 +11,12 @@ import {
 } from '@/services/attendanceService';
 import { listHolidays, getOutlet } from '@/services/tenantService';
 import { useMonthPaidDays, paidDaysBox } from '@/hooks/useMonthPaidDays';
+import { NAMED_LEAVES, UNPAID_LEAVE_LABEL, showsNamedLeave, showsSandwichAbsent } from '@/lib/paidDays';
 import { todayStr, dateStr, fmtTime12, fmtDuration, monthLabel, isTenantWeeklyOff, holidayForEmployee, isBeforeJoining, regularizeMinDate, regularizeWindowLabel, earlyLateGraceNotice, earlyLateDayNote, comparePunches, fmtPunchTime12, isRaniwalaTenant } from '@/lib/helpers';
 import RegularizeExtensionNotice from '@/components/RegularizeExtensionNotice';
 import { useOnAttendanceChanged } from '@/lib/attendanceEvents';
+import RegularizeHoursSummary from '@/components/RegularizeHoursSummary';
+import { regularizeShiftRulesOn, fetchEmployeeShift, checkRegularizeTimes, cappedReasonNote } from '@/lib/regularizeHours';
 
 const REQ_COLOR = { Approved: 'var(--success)', Rejected: 'var(--danger)', Pending: 'var(--warning)' };
 
@@ -23,7 +26,7 @@ const REQ_COLOR = { Approved: 'var(--success)', Rejected: 'var(--danger)', Pendi
 // (Raniwala HR on Employee Calendar) adds an Edit Attendance button to the
 // day panel; bumping `reloadKey` reloads the month after HR's save.
 export function AttendanceContent({ employee = null, readOnly = false, initialMonth, initialYear, onMonthChange, onEditDay, reloadKey = 0 } = {}) {
-  const { profile: authProfile, tenant } = useAuth();
+  const { profile: authProfile, tenant, user } = useAuth();
   const profile = employee || authProfile;
   const [attMonth, setAttMonth]       = useState(initialMonth ?? new Date().getMonth());
   const [attYear, setAttYear]         = useState(initialYear ?? new Date().getFullYear());
@@ -32,6 +35,16 @@ export function AttendanceContent({ employee = null, readOnly = false, initialMo
       ? todayStr()
       : `${initialYear}-${String(initialMonth + 1).padStart(2, '0')}-01`
   ));
+  // Shift-hours rule (Raniwala + pilot account): total hours + cap at the shift on the regularize form.
+  const regPilot = !employee && regularizeShiftRulesOn(tenant, authProfile?.email || user?.email);
+  const [regShift, setRegShift] = useState(null);
+  const [regAnchor, setRegAnchor] = useState('in'); // side that is a real punch
+  useEffect(() => {
+    if (!regPilot) return;
+    let cancelled = false;
+    fetchEmployeeShift(profile, tenant, selectedDate).then((s) => { if (!cancelled) setRegShift(s); });
+    return () => { cancelled = true; };
+  }, [regPilot, profile, tenant, selectedDate]);
   const [myRecords, setMyRecords]     = useState([]);
   const [holidays, setHolidays]       = useState([]);
   // Own outlet — its weekly_off_days (e.g. Raniwala's Delhi outlet off Monday
@@ -81,7 +94,9 @@ export function AttendanceContent({ employee = null, readOnly = false, initialMo
 
   // ...and at once while the page is open (own view only: the feed is the
   // signed-in person's notifications).
-  useOnAttendanceChanged(() => { fetchMyAttendance(); fetchMyReqs(); }, !employee);
+  // The paid days follow too (HR changed a leave's type / dates, set a day).
+  const [liveKey, setLiveKey] = useState(0);
+  useOnAttendanceChanged(() => { fetchMyAttendance(); fetchMyReqs(); setLiveKey((k) => k + 1); }, !employee);
 
   const fetchHolidayData = useCallback(async () => {
     if (!tenant) return;
@@ -94,7 +109,7 @@ export function AttendanceContent({ employee = null, readOnly = false, initialMo
 
   // Weekly offs the sandwich rule made Absent (unpaid) or Leave, as Run Payroll pays them.
   // Raniwala: also the month's paid days so far, as Run Payroll counts them.
-  const monthPay = useMonthPaidDays({ tenant, employee: profile, outlet: myOutlet, year: attYear, month: attMonth, reloadKey });
+  const monthPay = useMonthPaidDays({ tenant, employee: profile, outlet: myOutlet, year: attYear, month: attMonth, reloadKey: `${reloadKey}-${liveKey}` });
   const paidBox = paidDaysBox(monthPay);
 
   const openReqModal = () => {
@@ -102,6 +117,28 @@ export function AttendanceContent({ employee = null, readOnly = false, initialMo
       .sort(comparePunches);
     const firstIn = dayPunches.find((p) => p.punch_type === 'in')?.punch_time;
     const lastOut = [...dayPunches].reverse().find((p) => p.punch_type === 'out')?.punch_time;
+    if (regPilot) {
+      // A lone afternoon/evening scan is the Clock Out the employee did make
+      // (they forgot the Clock In), not a Clock In: pre-filling it as Clock In
+      // is how 9:30 PM / 10:30 PM "clock-ins" were requested.
+      const shiftStart = regShift?.start || (tenant?.shift_start || '').slice(0, 5);
+      const shiftEnd   = regShift?.end   || (tenant?.shift_end   || '').slice(0, 5);
+      const lone = dayPunches.length === 1 ? (dayPunches[0].punch_time || '').slice(0, 5) : null;
+      let inT  = (firstIn || '').slice(0, 5);
+      let outT = (lastOut || '').slice(0, 5);
+      let anchor = inT ? 'in' : 'out';
+      // Afternoon = 12:00, or 90 min after the employee's own shift start when
+      // that is later: a 12:05 scan on a 12:00 - 17:30 shift is the Clock In.
+      const [sh, sm] = (shiftStart || '00:00').split(':').map(Number);
+      const lateIn = Math.min(sh * 60 + sm + 90, 23 * 60 + 59);
+      const lateInT = `${String(Math.floor(lateIn / 60)).padStart(2, '0')}:${String(lateIn % 60).padStart(2, '0')}`;
+      const outFrom = lateInT > '12:00' ? lateInT : '12:00';
+      if (lone && lone >= outFrom) { inT = ''; outT = lone; anchor = 'out'; }
+      setRegAnchor(outT && !inT ? 'out' : anchor);
+      setReqForm({ clockInTime: inT || shiftStart, clockOutTime: outT || shiftEnd, reason: '' });
+      setShowReqModal(true);
+      return;
+    }
     setReqForm({
       clockInTime:  (firstIn || tenant?.shift_start || '').slice(0, 5),
       clockOutTime: (lastOut || tenant?.shift_end   || '').slice(0, 5),
@@ -110,17 +147,25 @@ export function AttendanceContent({ employee = null, readOnly = false, initialMo
     setShowReqModal(true);
   };
 
+  const regCheck = regPilot ? checkRegularizeTimes(reqForm.clockInTime, reqForm.clockOutTime, regShift, regAnchor) : null;
+
   const handleSubmitReq = async () => {
     if (!reqForm.clockInTime || !reqForm.clockOutTime) return showToast('Please provide both clock-in and clock-out times', 'error');
     if (!reqForm.reason.trim()) return showToast('Reason is required', 'error');
+    if (regCheck?.state === 'error') return showToast(regCheck.message, 'error');
+    const sendIn  = regCheck?.state === 'capped' ? regCheck.inTime  : reqForm.clockInTime;
+    const sendOut = regCheck?.state === 'capped' ? regCheck.outTime : reqForm.clockOutTime;
+    const sendReason = regCheck?.state === 'capped'
+      ? `${reqForm.reason.trim()} ${cappedReasonNote(reqForm.clockInTime, reqForm.clockOutTime, regCheck)}`
+      : reqForm.reason.trim();
     if (selectedDate < regularizeMinDate(tenant)) return showToast(`Regularization can only be requested for ${regularizeWindowLabel(tenant)}`, 'error');
     setSubmittingReq(true);
     try {
       const { error, tier } = await submitRegularizeRequest(tenant.id, profile.id, {
         date:         selectedDate,
-        clockInTime:  reqForm.clockInTime,
-        clockOutTime: reqForm.clockOutTime,
-        reason:       reqForm.reason.trim(),
+        clockInTime:  sendIn,
+        clockOutTime: sendOut,
+        reason:       sendReason,
       });
       if (error) throw error;
       showToast(tier === 'self' ? 'Auto-approved! Attendance updated.'
@@ -183,11 +228,28 @@ export function AttendanceContent({ employee = null, readOnly = false, initialMo
     // (that work earns comp off) — only an untouched off day shows as off.
     // Before joining the calendar is blank: no absence, no holiday.
     const worked   = rec && (Number(rec.total_hours) > 0 || rec.status === 'Pending Approval');
+    // An off day the sandwich rule left unpaid (also with the DB's 'Leave'
+    // row between two unpaid leaves), or no present day this month.
+    const offAbsent = (holiday || isWeekend) && showsSandwichAbsent(monthPay.absent, ds, rec);
+    const named = !offAbsent && showsNamedLeave(monthPay.namedLeave[ds], rec) ? monthPay.namedLeave[ds] : null;
     if (isFuture || (!rec && isBeforeJoining(profile, ds))) { cls = 'future'; }
+    else if (offAbsent) { cls = 'absent'; hoursStr = monthPay.neverPresent ? 'Unpaid' : 'Sandwich'; }
+    // Own Marriage / Misfortune Leave: named, never Absent (paid in full).
+    // Unpaid Leave: named, red (not paid).
+    else if (named) { cls = named === UNPAID_LEAVE_LABEL ? 'absent' : 'leave'; hoursStr = NAMED_LEAVES[named][0]; }
+    // Half-day leave approved, no punch / Absent: Half Day, the other half
+    // marked present (paidDays' HALF_LEAVE_PRESENT_FROM).
+    else if (monthPay.halfPresent.has(ds)) { cls = 'half-day'; hoursStr = 'Half Day'; }
     else if (worked)    { cls = rec.status?.toLowerCase().replace(/\s/g, '-') || 'present'; hoursStr = fmtDuration(rec.total_hours); }
+    // A Half Day set by HR with no hours (e.g. Factory, 11 Nov 2026 Diwali)
+    // reads "Half Day", even on a weekly off / holiday.
+    else if (rec?.status === 'Half Day') { cls = 'half-day'; hoursStr = 'Half Day'; }
+    // A day HR set as a weekly off (20261126_6): an off day, not an absence.
+    else if (rec?.status === 'Weekly Off') { cls = 'weekend'; hoursStr = 'Weekly Off'; }
+    // A day HR set as a holiday for this employee (20261128_4).
+    else if (rec?.status === 'Holiday') { cls = 'holiday'; hoursStr = holiday?.name || 'Holiday'; }
     // An off day (weekly off or holiday) the sandwich rule took, or not paid
     // because there is no present day in the month (3 Nov 2026).
-    else if ((holiday || isWeekend) && !rec && monthPay.absent.has(ds)) { cls = 'absent'; hoursStr = monthPay.neverPresent ? 'Unpaid' : 'Sandwich'; }
     else if ((holiday || isWeekend) && !rec && monthPay.leave.has(ds)) { cls = 'leave'; hoursStr = 'Sandwich'; }
     else if (holiday)   { cls = 'holiday'; hoursStr = holiday.name; }
     else if (isWeekend) { cls = 'weekend'; }
@@ -233,21 +295,30 @@ export function AttendanceContent({ employee = null, readOnly = false, initialMo
   }
 
   // ── Summary ─────────────────────────────────────────────────────────────────
-  const summary = { present: 0, absent: 0, halfDay: 0, late: 0, leaves: 0, totalHours: 0, earlyLate: 0, earlyLateGraced: 0, mispunch: 0 };
+  // holidays: paid holidays not worked (outlet holiday or one HR set), not
+  // taken by the sandwich rule — paid like a present day (Raniwala).
+  const summary = { present: 0, holidays: 0, absent: 0, halfDay: 0, late: 0, leaves: 0, unpaidLeaves: 0, totalHours: 0, earlyLate: 0, earlyLateGraced: 0, mispunch: 0 };
   for (let d = 1; d <= daysInMonth; d++) {
     const date = new Date(attYear, attMonth, d);
     if (date > today) continue;
     const ds = dateStr(date);
-    if (isTenantWeeklyOff(date, tenant, myOutlet, profile)
-      || (!isBeforeJoining(profile, ds) && holidayForEmployee(approvedHolidays, ds, profile, myOutlet))) {
+    const isHoliday = !isBeforeJoining(profile, ds) && !!holidayForEmployee(approvedHolidays, ds, profile, myOutlet);
+    if (isTenantWeeklyOff(date, tenant, myOutlet, profile) || isHoliday) {
       // An untouched weekly off / holiday is skipped, unless the sandwich rule took it.
       const rec = myRecords.find((r) => r.date === ds);
-      if (!rec && monthPay.absent.has(ds)) summary.absent++;
+      if (rec?.status === 'Half Day' && !Number(rec.total_hours)) summary.halfDay++; // HR-set Half Day
+      else if (showsSandwichAbsent(monthPay.absent, ds, rec)) summary.absent++;
       else if (!rec && monthPay.leave.has(ds)) summary.leaves++;
+      else if (rec?.status === 'Holiday' || (isHoliday && !rec)) summary.holidays++;
       continue;
     }
     if (isBeforeJoining(profile, ds)) continue;
     const rec = myRecords.find((r) => r.date === ds);
+    if (showsNamedLeave(monthPay.namedLeave[ds], rec)) {
+      if (monthPay.namedLeave[ds] === UNPAID_LEAVE_LABEL) summary.unpaidLeaves++; else summary.leaves++;
+      continue;
+    }
+    if (monthPay.halfPresent.has(ds)) { summary.halfDay++; summary.totalHours += rec?.total_hours || 0; continue; }
     if (!rec?.status) { if (date < today) summary.absent++; continue; }
     if (rec.status === 'Present')  summary.present++;
     else if (rec.status === 'Late')     { summary.late++; summary.present++; }
@@ -255,6 +326,7 @@ export function AttendanceContent({ employee = null, readOnly = false, initialMo
     else if (rec.status === 'Mispunch') summary.mispunch++;
     else if (rec.status === 'Leave')    summary.leaves++;
     else if (rec.status === 'Absent')   summary.absent++;
+    else if (rec.status === 'Holiday')  summary.holidays++; // HR set a working day as a holiday (20261128_4)
     summary.totalHours += rec.total_hours || 0;
     if (rec.early_late_flag) summary.earlyLate++;
     if (rec.early_late_graced) summary.earlyLateGraced++;
@@ -273,7 +345,10 @@ export function AttendanceContent({ employee = null, readOnly = false, initialMo
   );
   // HR's Edit Attendance (Employee Calendar): the day's status as shown.
   const canEditDay = !!onEditDay && selectedDate && selectedDate <= todayStr() && !isBeforeJoining(profile, selectedDate);
-  const selectedStatus = selectedRec?.status
+  const selectedOffAbsent = showsSandwichAbsent(monthPay.absent, selectedDate, selectedRec);
+  const selectedNamed = !selectedOffAbsent && showsNamedLeave(monthPay.namedLeave[selectedDate], selectedRec) ? monthPay.namedLeave[selectedDate] : null;
+  const selectedStatus = (selectedOffAbsent ? 'Absent' : selectedNamed ? 'Leave' : null)
+    || (monthPay.halfPresent.has(selectedDate) ? 'Half Day' : selectedRec?.status)
     || (monthPay.absent.has(selectedDate) ? 'Absent' : monthPay.leave.has(selectedDate) ? 'Leave'
       : holidayForEmployee(holidays.filter((h) => h.status === 'Approved'), selectedDate, profile, myOutlet) ? 'Holiday'
       : selectedDate && isTenantWeeklyOff(new Date(selectedDate + 'T00:00:00'), tenant, myOutlet, profile) ? 'Weekend'
@@ -289,7 +364,19 @@ export function AttendanceContent({ employee = null, readOnly = false, initialMo
 
         {/* Summary bar */}
         <div className="att-summary-bar">
-          <div className="att-summary-item"><div className="att-s-val" style={{ color: 'var(--success)' }}>{summary.present}</div><div className="att-s-lbl">Present</div></div>
+          <div className="att-summary-item" title={raniwala && summary.holidays ? `${summary.present} present + ${summary.holidays} paid holiday${summary.holidays === 1 ? '' : 's'}` : undefined}>
+            <div className="att-s-val" style={{ color: 'var(--success)' }}>{summary.present}</div>
+            <div className="att-s-lbl">Present</div>
+            {raniwala && summary.holidays > 0 && (
+              <div className="att-s-lbl" style={{ fontSize: 10, opacity: 0.85 }}>with holidays: {summary.present + summary.holidays}</div>
+            )}
+          </div>
+          {raniwala && (
+            <div className="att-summary-item" title="Paid holidays this month you did not work (a worked holiday counts as Present)">
+              <div className="att-s-val" style={{ color: 'var(--info, #0ea5e9)' }}>{summary.holidays}</div>
+              <div className="att-s-lbl">Holiday</div>
+            </div>
+          )}
           <div className="att-summary-item"><div className="att-s-val" style={{ color: 'var(--danger)' }}>{summary.absent}</div><div className="att-s-lbl">Absent</div></div>
           <div className="att-summary-item"><div className="att-s-val" style={{ color: 'var(--warning)' }}>{summary.halfDay}</div><div className="att-s-lbl">Half Day</div></div>
           <div className="att-summary-item"><div className="att-s-val" style={{ color: 'var(--accent)' }}>{summary.late}</div><div className="att-s-lbl">Late</div></div>
@@ -301,6 +388,9 @@ export function AttendanceContent({ employee = null, readOnly = false, initialMo
             <div className="att-s-lbl">Early Left / Late Arrival</div>
           </div>
           <div className="att-summary-item"><div className="att-s-val" style={{ color: 'var(--purple)' }}>{summary.leaves}</div><div className="att-s-lbl">Leaves</div></div>
+          {raniwala && summary.unpaidLeaves > 0 && (
+            <div className="att-summary-item" title="Approved unpaid leave: these days are not paid"><div className="att-s-val" style={{ color: 'var(--danger)' }}>{summary.unpaidLeaves}</div><div className="att-s-lbl">Unpaid Leave</div></div>
+          )}
           <div className="att-summary-item"><div className="att-s-val" style={{ color: 'var(--primary)' }}>{fmtDuration(summary.totalHours)}</div><div className="att-s-lbl">Total Hours</div></div>
           {paidBox && (
             <div className="att-summary-item" title={paidBox.title}>
@@ -350,7 +440,7 @@ export function AttendanceContent({ employee = null, readOnly = false, initialMo
               <h3>Day Timeline</h3>
               {canEditDay && (
                 <button className="btn btn-primary btn-sm" onClick={() => onEditDay(selectedDate, selectedRec || null, selectedStatus)}
-                  title="Change this day's status (Present / Late / Half Day / Absent / Grace)">
+                  title="Change this day's status (Present / Late / Half Day / Absent / Grace / Weekly Off / Holiday)">
                   <i className="fas fa-pen" /> Edit Attendance
                 </button>
               )}
@@ -364,13 +454,27 @@ export function AttendanceContent({ employee = null, readOnly = false, initialMo
               {selectedDate && (
                 <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--primary)', marginBottom: 12 }}>
                   {selectedLabel}
-                  {raniwala && selectedRec?.status === 'Leave' && (
-                    <span className="rw-on-leave-pill" style={{ marginLeft: 8 }}>On Leave</span>
+                  {raniwala && selectedOffAbsent && (
+                    <span className="badge badge-danger" style={{ marginLeft: 8 }}>{monthPay.neverPresent ? 'Unpaid · no present day this month' : 'Absent · sandwich rule (unpaid)'}</span>
+                  )}
+                  {raniwala && selectedNamed === UNPAID_LEAVE_LABEL && (
+                    <span className="badge badge-danger" style={{ marginLeft: 8 }}>Unpaid Leave · not paid</span>
+                  )}
+                  {raniwala && !selectedOffAbsent && selectedNamed !== UNPAID_LEAVE_LABEL && (selectedNamed || selectedRec?.status === 'Leave') && (
+                    <span className="rw-on-leave-pill" style={{ marginLeft: 8 }}>{selectedNamed ? `${selectedNamed} · paid` : 'On Leave'}</span>
+                  )}
+                  {selectedRec?.status === 'Half Day' && (
+                    <span className="badge badge-warning" style={{ marginLeft: 8 }}>Half Day</span>
                   )}
                 </div>
               )}
 
-              {sortedPunches.length === 0 ? (
+              {sortedPunches.length === 0 && selectedRec?.status === 'Half Day' ? (
+                <p style={{ fontSize: 13, color: 'var(--warning)' }}>
+                  <i className="fas fa-adjust" style={{ marginRight: 6 }} />
+                  Half Day, marked by HR: half a working day is counted for this date.
+                </p>
+              ) : sortedPunches.length === 0 ? (
                 <p style={{ color: 'var(--text-muted)', fontSize: 13 }}>
                   No punches recorded for this day.
                 </p>
@@ -471,7 +575,7 @@ export function AttendanceContent({ employee = null, readOnly = false, initialMo
         footer={
           <>
             <button className="btn btn-outline" onClick={() => setShowReqModal(false)} disabled={submittingReq}>Cancel</button>
-            <button className="btn btn-primary" onClick={handleSubmitReq} disabled={submittingReq}>
+            <button className="btn btn-primary" onClick={handleSubmitReq} disabled={submittingReq || regCheck?.state === 'error'}>
               {submittingReq
                 ? <><div className="spinner" style={{ width: 16, height: 16, borderWidth: 2 }} /> Submitting…</>
                 : <><i className="fas fa-paper-plane" /> Submit Request</>}
@@ -500,6 +604,7 @@ export function AttendanceContent({ employee = null, readOnly = false, initialMo
               onChange={e => setReqForm({ ...reqForm, clockOutTime: e.target.value })} />
           </div>
         </div>
+        {regPilot && <RegularizeHoursSummary check={regCheck} shift={regShift} />}
         <div className="form-group">
           <label className="form-label">Reason *</label>
           <textarea

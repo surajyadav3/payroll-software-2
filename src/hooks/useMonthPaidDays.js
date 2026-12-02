@@ -1,12 +1,12 @@
 import { useEffect, useState } from 'react';
 import { dateStr, todayStr, isRaniwalaTenant } from '@/lib/helpers';
-import { calendarPaidDays } from '@/lib/paidDays';
+import { calendarPaidDays, namedLeaveByDate } from '@/lib/paidDays';
 import { fetchEmployeeSandwichInputs } from '@/services/leaveService';
 import { fetchMonthPaidDays, subscribePayrollMonthInputs } from '@/services/payrollMonthInputsService';
 
 const EDGE_DAYS = 3; // same as Run Payroll's SANDWICH_EDGE_DAYS
 const EMPTY = {
-  absent: new Set(), leave: new Set(), paidDays: null, daysCounted: null, running: false, through: null,
+  absent: new Set(), leave: new Set(), halfPresent: new Set(), namedLeave: {}, paidDays: null, daysCounted: null, running: false, through: null,
   source: null, attendancePaidDays: null, lateDays: null, neverPresent: false, presentDays: null,
 };
 
@@ -20,17 +20,22 @@ const RULE = 'Weekly offs, holidays and paid leave are paid; absent days, unpaid
  * From attendance: "Paid Days till 31 Oct" while the month runs, "Paid Days (of 30)" after.
  * Once HR set the month's paid days on Run Payroll, or the payslip is out,
  * that figure, with a note saying where it comes from.
+ * `showAttendance`: full HR only — the attendance figure next to HR's /
+ * the payslip's. The employee and HR Support see only what is paid; a gap is
+ * HR's to settle (Difference › Attendance Difference, 20261121_3).
+ * `forOther`: someone else's figure (the L1's view of a member, 20261122_1),
+ * so the note doesn't say "your".
  */
-export function paidDaysBox(monthPay) {
+export function paidDaysBox(monthPay, { showAttendance = false, forOther = false } = {}) {
   if (monthPay?.paidDays == null) return null;
   const value = fmtDays(monthPay.paidDays);
-  const fromAtt = monthPay.attendancePaidDays != null ? fmtDays(monthPay.attendancePaidDays) : null;
+  const fromAtt = showAttendance && monthPay.attendancePaidDays != null ? fmtDays(monthPay.attendancePaidDays) : null;
   if (monthPay.source === 'payslip') {
     return {
       value,
       label: `Paid Days (of ${monthPay.daysCounted})`,
       title: `The paid days on this month's payslip.${fromAtt != null ? ` Attendance alone gives ${fromAtt}.` : ''}`,
-      note: 'From your payslip',
+      note: forOther ? 'From the payslip' : 'From your payslip',
     };
   }
   if (monthPay.source === 'hr') {
@@ -57,7 +62,8 @@ export function paidDaysBox(monthPay) {
  * One employee's month (0-indexed) as Raniwala's Run Payroll pays it, for the
  * attendance screens — the same calendarPaidDays call, on the same data:
  * - paidDays: what the employee is paid for. The payslip's days once there
- *   is one (source 'payslip'; the employee sees it once released); else the
+ *   is one (source 'payslip'; same for HR, HR Support and the employee,
+ *   20261121_2); else the
  *   paid days HR typed on Run Payroll less HR's late deduction days (source
  *   'hr', month_paid_days 20261103_1); else worked out from attendance
  *   (source 'attendance'), till today while the month runs, before any late
@@ -69,6 +75,8 @@ export function paidDaysBox(monthPay) {
  *   absences, or between leaves with no balance left), or all of them when
  *   the employee never came in (`neverPresent`).
  * - leave: weekly offs / holidays between two leaves, charged to the balance.
+ * - namedLeave: { [date]: label } — Own Marriage / Misfortune Leave (paid in
+ *   full) and Unpaid Leave days, shown by name (paidDays NAMED_LEAVES). Raniwala.
  * Raniwala only (paidDays) / sandwich rule on (absent, leave); else empty.
  */
 export function useMonthPaidDays({ tenant, employee, outlet, year, month, reloadKey = 0 }) {
@@ -130,7 +138,9 @@ export function useMonthPaidDays({ tenant, employee, outlet, year, month, reload
       // The last day counted: today once it is punched / an off day, else yesterday.
       const through = r.daysCounted > 0 ? `${monthKey}-${String(r.daysCounted).padStart(2, '0')}` : null;
       setState({
-        absent, leave, paidDays: raniwala ? paidDays : null, daysCounted, running, through,
+        absent, leave, halfPresent: new Set(raniwala ? r.halfPresentDates || [] : []),
+        namedLeave: raniwala ? namedLeaveByDate(inp.leaves, `${monthKey}-01`, monthEnd, inp.unpaidLeaveTypes, inp.sandwichDays) : {},
+        paidDays: raniwala ? paidDays : null, daysCounted, running, through,
         source: raniwala ? source : null, attendancePaidDays: raniwala ? attendancePaidDays : null,
         lateDays, neverPresent: !!r.neverPresent, presentDays: r.presentDays,
       });

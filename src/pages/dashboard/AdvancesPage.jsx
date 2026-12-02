@@ -7,7 +7,7 @@ import { useAuth } from '@/context/AuthContext';
 import { useOutletView } from '@/context/OutletViewContext';
 import { listAdvances, createAdvance, updateAdvance, deleteAdvance } from '@/services/advanceService';
 import { listActiveEmployees } from '@/services/employeeService';
-import { fmt, getInitials, getAvatarColor, fullName, scopedToOutlet, isRaniwalaTenant, isRaniwalaHrLogin, todayStr, monthLabel } from '@/lib/helpers';
+import { fmt, getInitials, getAvatarColor, fullName, scopedToOutlet, isRaniwalaTenant, isRaniwalaNonPayrollLogin, todayStr, monthLabel } from '@/lib/helpers';
 import { advanceEligibility, fmtYmd } from '@/lib/raniwalaPayroll';
 
 export default function AdvancesPage() {
@@ -35,7 +35,7 @@ export default function AdvancesPage() {
         listActiveEmployees(tenant.id),
       ]);
       setAdvances(scopedToOutlet(advsRes.data, outletProfileIds));
-      setEmployees(scopedToOutlet(empsRes.data, outletProfileIds, 'id').filter((e) => !(raniwala && isRaniwalaHrLogin(e))));
+      setEmployees(scopedToOutlet(empsRes.data, outletProfileIds, 'id').filter((e) => !(raniwala && isRaniwalaNonPayrollLogin(e))));
     } finally {
       setLoading(false);
     }

@@ -750,10 +750,10 @@ BEGIN
            'status', CASE WHEN s.profile_id IS NOT NULL AND (s.clear_at IS NULL OR s.clear_at > now()) AND (s.emoji IS NOT NULL OR s.text IS NOT NULL)
                           THEN jsonb_build_object('emoji', s.emoji, 'text', s.text) END,
            'dnd', COALESCE(s.dnd_until > now(), false))
-           ORDER BY cm.role = 'owner' DESC, lower(COALESCE(work_name(p.id), ''))), '[]'::jsonb)
+           ORDER BY cm.role = 'owner' DESC, lower(COALESCE(work_name(p.id), '')))
     FROM work_channel_members cm JOIN profiles p ON p.id = cm.profile_id AND p.status = 'Active'
     LEFT JOIN work_chat_status s ON s.profile_id = p.id
-    WHERE cm.channel_id = p_channel);
+    WHERE cm.channel_id = p_channel), '[]'::jsonb);
 END;
 $$;
 

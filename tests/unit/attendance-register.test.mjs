@@ -261,3 +261,56 @@ test('weekly off per employee (Gurgaon): own Weekly Holiday, Flexible falls back
   });
   assert.deepEqual(rows[0].cells.map((c) => c.code), ['', 'WO']);
 });
+
+test('register: unpaidOffDates (Run Payroll) turn WO / HOL into A, never an HR weekly off', () => {
+  const holidays = [{ date: '2026-10-07', outlet_id: null }];
+  const args = { fromDate: '2026-10-04', toDate: '2026-10-08', today: '2026-10-20', holidays };
+  const entries = build({ attByProfile: { e1: { '2026-10-06': rec('Weekly Off', 0) } }, ...args });
+  const codes = (unpaidOffDates) => buildRegister({ entries, tenant, outlets, ...args, unpaidOffDates }).rows[0].cells.map((c) => c.code);
+  assert.deepEqual(codes(undefined), ['WO', 'A', 'WO', 'HOL', 'A']);
+  const marked = buildRegister({ entries, tenant, outlets, ...args, unpaidOffDates: { e1: ['2026-10-04', '2026-10-06', '2026-10-07'] } }).rows[0];
+  assert.deepEqual(marked.cells.map((c) => c.code), ['A', 'A', 'WO', 'A', 'A']);
+  assert.equal(marked.counts.A, 4);
+  assert.equal(marked.counts.HOL, undefined);
+});
+
+test('from Nov 2026 an approved half-day leave date with no row or Absent is Half Day (HF)', () => {
+  // Mon 9 – Fri 13 Nov 2026.
+  const half = (date, half_day = 'first_half') => ({ profile_id: 'e1', status: 'Approved', start_date: date, end_date: date, half_day });
+  const [entry] = build({
+    fromDate: '2026-11-09', toDate: '2026-11-13', today: '2026-11-28',
+    attByProfile: { e1: { '2026-11-10': rec('Absent', 0), '2026-11-09': rec('Present', 9, '10:00', '19:00') } },
+    leaves: [half('2026-11-10', 'second_half'), half('2026-11-12'), half('2026-11-13'), half('2026-11-13', 'second_half')],
+  });
+  const s = statuses(entry);
+  assert.equal(s['2026-11-10'], 'Half Day');
+  assert.equal(s['2026-11-12'], 'Half Day');
+  assert.equal(s['2026-11-13'], 'Leave');   // both halves: a day of leave
+  assert.equal(s['2026-11-11'], 'Absent');
+});
+
+test('register: Own Marriage / Misfortune Leave = ML / MFL, Unpaid Leave = UL, an unpaid sandwiched Leave row = A', () => {
+  const lv = (start_date, end_date, leave_type, over = {}) => ({ profile_id: 'e1', status: 'Approved', start_date, end_date, leave_type, ...over });
+  const args = {
+    attByProfile: { e1: {
+      '2026-10-05': rec('Leave', 0),
+      '2026-10-06': rec('Absent', 0),   // left Absent after HR's change: still the leave
+      '2026-10-09': rec('Leave', 0),
+      '2026-10-10': rec('Leave', 0),
+      '2026-10-11': rec('Leave', 0),    // Sunday the DB marked inside the Unpaid Leave
+    } },
+    leaves: [
+      lv('2026-10-05', '2026-10-06', 'Own Marriage Leave'),
+      lv('2026-10-07', '2026-10-07', 'Misfortune Leave'),
+      lv('2026-10-08', '2026-10-08', 'Earned Leave', { unpaid_days: 1 }),
+      lv('2026-10-09', '2026-10-12', 'Unpaid Leave'),
+    ],
+    fromDate: '2026-10-05', toDate: '2026-10-12', today: '2026-10-20',
+  };
+  const entries = build({ ...args, unpaidLeaveTypes: ['Unpaid Leave'] });
+  const label = Object.fromEntries(entries[0].rows.map((r) => [r.date, r.leaveLabel]));
+  assert.equal(label['2026-10-06'], 'Own Marriage Leave');
+  const { rows: [row] } = buildRegister({ entries, tenant, outlets, ...args, unpaidOffDates: { e1: ['2026-10-11'] } });
+  assert.deepEqual(row.cells.map((c) => c.code), ['ML', 'ML', 'MFL', 'UL', 'UL', 'UL', 'A', 'UL']);
+  assert.equal(row.presentDays, 0);
+});

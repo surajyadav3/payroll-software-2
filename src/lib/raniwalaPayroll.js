@@ -22,7 +22,7 @@ export const RANIWALA_RULES = {
   pfBasicCeiling: 25000,
   pfEmployeeRate: 12,
   pfEmployerRate: 13,
-  // ESIC only exists for a Basic below this limit.
+  // ESIC only exists for a Basic up to this limit (the limit itself included).
   esicBasicLimit: 21000,
   esicEmployeeRate: 0.75,
   esicEmployerRate: 3.25,
@@ -50,26 +50,140 @@ export const isRaniwalaFactoryOutlet = (outletName) => /factory/i.test(outletNam
 export const factoryOtSeparate = (year, month) => year * 12 + month >= 2026 * 12 + 9;
 
 /**
- * Compulsory PF and ESIC (HR, 9 and 12 Nov 2026), on the full-month Basic of
- * the structure gross (employee_salaries.gross):
- *   PF    Basic of Rs.25,000 or less, from October 2026 — every such
- *         employee, HR's "PF applies" tick cannot switch it off. Above
- *         Rs.25,000 the tick still decides. September 2026 and earlier are
- *         on HR's ticks alone.
- *   ESIC  Basic below Rs.21,000, in every month — always on, no tick can
- *         switch it off. From Rs.21,000 there is no ESIC at all.
- * `month` is 0-indexed.
+ * Compulsory PF and ESIC (HR, 9, 12 and 13 Nov 2026: "this is must", for
+ * September and October 2026 too), on the full-month Basic of the structure
+ * gross (employee_salaries.gross), in every month:
+ *   PF    Basic of Rs.25,000 or less — every such employee, HR's "PF
+ *         applies" tick (and a part's PF tick) cannot switch it off. Above
+ *         Rs.25,000 the tick still decides.
+ *   ESIC  Basic of Rs.21,000 or less — always on, no tick can switch it
+ *         off. Above Rs.21,000 there is no ESIC at all.
  */
-const pfMandatoryFrom = (year, month) => year * 12 + month >= 2026 * 12 + 9;
 const fullBasicOf = (gross) => raniwalaStructure(gross).basic;
-export const raniwalaPfMandatory = (gross, year, month) => {
+export const raniwalaPfMandatory = (gross) => {
   const basic = fullBasicOf(gross);
-  return pfMandatoryFrom(year, month) && basic > 0 && basic <= RANIWALA_RULES.pfBasicCeiling;
+  return basic > 0 && basic <= RANIWALA_RULES.pfBasicCeiling;
 };
-export const raniwalaEsicMandatory = (gross) => {
-  const basic = fullBasicOf(gross);
-  return basic > 0 && basic < RANIWALA_RULES.esicBasicLimit;
+export const raniwalaEsicCovered = (fullBasic) => Number(fullBasic) > 0 && Number(fullBasic) <= RANIWALA_RULES.esicBasicLimit;
+export const raniwalaEsicMandatory = (gross) => raniwalaEsicCovered(fullBasicOf(gross));
+
+/**
+ * HR filled the monthly CTC equal to the monthly gross (user, 30 Nov 2026):
+ * CTC = gross + the employer's PF / ESIC, so nothing on top means the
+ * employee is not in PF — unless PF is compulsory (Basic of Rs.25,000 or
+ * less). ESIC needs nothing extra: it follows the Basic alone anyway.
+ */
+export const raniwalaCtcIsGross = (ctc, gross) =>
+  Number(ctc) > 0 && Number(gross) > 0 && Math.round(Number(ctc)) === Math.round(Number(gross));
+
+/** A UAN is on file for the employee (profiles.pf_number). */
+export const hasUan = (emp) => String(emp?.pf_number ?? '').trim() !== '';
+/** 'YYYY-MM' for a 0-indexed month: the key of employee_payroll_settings.pf_off_months. */
+export const pfMonthKey = (year, month) => `${year}-${String(month + 1).padStart(2, '0')}`;
+
+/**
+ * HR's standing PF / ESIC decision from a Master Report import
+ * (employee_payroll_settings.pf_switches / esic_switches, 20261123_2):
+ * [{ from: 'YYYY-MM', on }]. The entry in force for a month is the latest
+ * one from that month or earlier; it carries on to every later month until
+ * HR imports another value (user, 23 Nov 2026: "the sheet wins"). Without a
+ * month, the one in force this month. null = no decision: the salary rules.
+ */
+export function statutorySwitchAt(list, year = null, month = null) {
+  const items = Array.isArray(list) ? list.filter((e) => e && /^\d{4}-\d{2}$/.test(e.from)) : [];
+  if (!items.length) return null;
+  const now = new Date();
+  const key = year != null && month != null ? pfMonthKey(year, month) : pfMonthKey(now.getFullYear(), now.getMonth());
+  return items.filter((e) => e.from <= key).sort((a, b) => (a.from < b.from ? 1 : -1))[0] || null;
+}
+
+/** `list` with HR's decision `on` from month `from` ('YYYY-MM') on: later entries give way to it. */
+export function withStatutorySwitch(list, from, on) {
+  const items = (Array.isArray(list) ? list : []).filter((e) => e && e.from < from);
+  return [...items, { from, on: !!on }].sort((a, b) => (a.from < b.from ? -1 : 1));
+}
+
+const monthText = (key) => {
+  const [y, m] = String(key || '').split('-').map(Number);
+  // MONTHS is declared further down; only read when called.
+  return y && m ? `${MONTHS[m - 1]} ${y}` : '';
 };
+
+/** Why PF / ESIC is on or off, with the month a sheet decision started. */
+export const statutoryReasonText = (status, texts) => {
+  const t = texts[status?.reason] || '';
+  return status?.from ? `${t} from ${monthText(status.from)}` : t;
+};
+
+export const PF_STATUS_TEXT = {
+  'sheet-on': 'Yes — set by HR',
+  'sheet-off': 'No — set by HR',
+  compulsory: 'Compulsory — Basic ₹25,000 or less',
+  uan: 'UAN on file',
+  on: 'PF applies (HR)',
+  'off-month': 'Switched off for this month (HR)',
+  off: 'Switched off (HR)',
+  'ctc-gross': 'No — CTC = Gross (no PF on top)',
+};
+
+/**
+ * Whether PF is deducted for one employee in one month (0-indexed), and why:
+ *   compulsory  full-month Basic of Rs.25,000 or less — always on; neither
+ *               HR's tick nor a month switch can take it off
+ *   ctc-gross   the month's CTC equals the gross (raniwalaCtcIsGross) — off,
+ *               above the compulsory Basic only (user, 30 Nov 2026)
+ *   off-month   HR switched PF off for this month only (pf_off_months)
+ *   uan         a UAN is on file — on for good (user, 23 Nov 2026: "if UAN
+ *               no is filled his PF is on for forever, HR can turn off
+ *               particularly for a month"); the DB keeps pf_applicable true
+ *   on / off    HR's "PF applies" tick (pf_applicable, on by default)
+ * `canSwitchMonth`: HR may switch this month off (or back on) — any month
+ * PF is not compulsory and not switched off for good.
+ * Without year/month only the standing rule is looked at (no month switch).
+ * `ctc`: the month's CTC (employee_salaries.ctc, as of the month); left out,
+ * the CTC = Gross rule is not looked at.
+ */
+export function raniwalaPfStatus({ gross, uan = false, settings = null, year = null, month = null, ctc = null }) {
+  const offMonth = year != null && month != null && (settings?.pf_off_months || []).includes(pfMonthKey(year, month));
+  // HR's Yes / No from a Master Report import wins over every rule below,
+  // the compulsory one included; a single month can still be switched off.
+  const sheet = statutorySwitchAt(settings?.pf_switches, year, month);
+  if (sheet) {
+    if (sheet.on && offMonth) return { on: false, reason: 'off-month', canSwitchMonth: true };
+    return { on: sheet.on, reason: sheet.on ? 'sheet-on' : 'sheet-off', canSwitchMonth: sheet.on, from: sheet.from };
+  }
+  if (raniwalaPfMandatory(gross)) return { on: true, reason: 'compulsory', canSwitchMonth: false };
+  if (raniwalaCtcIsGross(ctc, gross)) return { on: false, reason: 'ctc-gross', canSwitchMonth: false };
+  const standing = uan || settings?.pf_applicable !== false;
+  if (standing && offMonth) return { on: false, reason: 'off-month', canSwitchMonth: true };
+  if (uan) return { on: true, reason: 'uan', canSwitchMonth: true };
+  return standing
+    ? { on: true, reason: 'on', canSwitchMonth: true }
+    : { on: false, reason: 'off', canSwitchMonth: false };
+}
+
+export const ESIC_STATUS_TEXT = {
+  'sheet-on': 'Yes — set by HR',
+  'sheet-off': 'No — set by HR',
+  compulsory: 'Compulsory — Basic ₹21,000 or less',
+  'above-limit': 'Not covered — Basic above ₹21,000',
+};
+
+/**
+ * Whether ESIC is taken for one employee in one month (0-indexed): HR's Yes /
+ * No from a Master Report import (esic_switches) where there is one — a Yes
+ * takes ESIC even on a Basic above Rs.21,000 (`force`) — else the Basic
+ * alone (Rs.21,000 or less = on).
+ */
+export function raniwalaEsicStatus({ gross, settings = null, year = null, month = null }) {
+  const sheet = statutorySwitchAt(settings?.esic_switches, year, month);
+  if (sheet) {
+    return { on: sheet.on, reason: sheet.on ? 'sheet-on' : 'sheet-off', force: sheet.on, from: sheet.from };
+  }
+  return raniwalaEsicMandatory(gross)
+    ? { on: true, reason: 'compulsory', force: false }
+    : { on: false, reason: 'above-limit', force: false };
+}
 
 export const RANIWALA_LABELS = {
   totalEarnings: 'Total Earnings Before Deductions',
@@ -96,7 +210,42 @@ export const RANIWALA_SPLIT_MONTHS = {
 };
 
 const pad = (n) => String(n).padStart(2, '0');
-const toYmd = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+
+/**
+ * The CTC a slip / salary sheet shows for a month. User, 12 Nov 2026: in Sept
+ * and Oct 2026 an employee with neither PF nor ESIC on the month's slip has
+ * CTC = their gross (no employer contribution on top), whatever CTC was
+ * filled. Every other case: the CTC HR filled. `d` is the slip's
+ * breakdown.raniwala (or a draft's), `month` 0-indexed.
+ */
+const CTC_IS_GROSS_MONTHS = ['2026-09', '2026-10'];
+export const raniwalaSlipHasPfOrEsic = (d) => {
+  if (!d) return false;
+  const pf = d.pfOn ?? (num(d.pfEmployee) > 0 || num(d.pfEmployer) > 0);
+  const esic = (d.esicOn ?? d.esicApplicable) || num(d.esicEmployer) > 0;
+  return !!(pf || esic || (d.parts || []).some((p) => p.pfOn || p.esicApplicable));
+};
+/**
+ * The increment a slip with none stored on it shows (HR pages read it from
+ * the salary history): only from Nov 2026, the first month slips carry their
+ * increment (user, 2 Dec 2026), so the released Sept / Oct slips stay as they
+ * were. `month` 0-indexed.
+ */
+export const raniwalaFallbackIncrement = (emp, year, month) => (
+  `${year}-${pad(month + 1)}` >= '2026-11' ? emp?.salary_increment || null : null
+);
+
+export function raniwalaShownCtc(filledCtc, d, year, month) {
+  // The CTC of the slip's own month, stored on it when it was worked out
+  // (30 Nov 2026), wins over the CTC on the employee record today: a salary
+  // changed later never changes an old slip.
+  if (d?.ctc != null) filledCtc = num(d.ctc);
+  const gross = num(d?.grossSalary);
+  if (CTC_IS_GROSS_MONTHS.includes(`${year}-${pad(month + 1)}`) && gross > 0 && !raniwalaSlipHasPfOrEsic(d)) return gross;
+  return filledCtc;
+}
+
+const toYmd =(d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 const num = (v) => Number(v) || 0;
 
 /** `months` after a 'YYYY-MM-DD' date, as 'YYYY-MM-DD'. */
@@ -163,13 +312,14 @@ export function raniwalaPf(earnedBasic, months = 1, basicCeiling = RANIWALA_RULE
 
 /**
  * ESIC. Whether the employee is covered is decided on their full-month Basic
- * (below Rs.21,000), so a month with absences never moves anyone in or out of
+ * (Rs.21,000 or less), so a month with absences never moves anyone in or out of
  * ESIC; the contribution itself is 0.75% / 3.25% of the Basic earned, to the
  * nearest rupee — as on HR's "New Structure" salary breakup sheet (Basic
  * 15,617 gives 117 and 508).
  */
-export function raniwalaEsic(fullBasic, earnedBasic) {
-  const applicable = num(fullBasic) > 0 && num(fullBasic) < RANIWALA_RULES.esicBasicLimit;
+export function raniwalaEsic(fullBasic, earnedBasic, force = false) {
+  // `force`: HR set ESIC to Yes on a Master Report import (raniwalaEsicStatus).
+  const applicable = force || raniwalaEsicCovered(fullBasic);
   if (!applicable) return { applicable: false, employee: 0, employer: 0 };
   const earned = Math.max(0, num(earnedBasic));
   // Rates are in hundredths of a percent so the maths stays in whole numbers.
@@ -245,7 +395,7 @@ export function raniwalaBreakup(gross, retentionPercent = 0, pfRule = 'new') {
     pfRule: (RANIWALA_PF_RULES[pfRule] || RANIWALA_PF_RULES.new).key,
     pfCeiling: ceiling,
     pfCapped: fullBasic >= ceiling,
-    esicApplicable: fullBasic > 0 && fullBasic < RANIWALA_RULES.esicBasicLimit,
+    esicApplicable: raniwalaEsicCovered(fullBasic),
     month: column(1),
     annum: column(12),
   };
@@ -330,38 +480,38 @@ export const monthsThrough = (year, month, last) =>
  * Where one employee stands on retention for a payroll month, for the
  * Retention panel on Run Payroll:
  *   'taken'  retention is taken this month
- *   'needs'  HR has to act: a rate is set without a probation date, retention
- *            was taken last month but none is set now, the employee is on
- *            probation with no retention, or joined this / last month with none
+ *   'needs'  HR has to act for an employee who JOINED IN THIS payroll month
+ *            (user, 13 Nov 2026: November payroll asks about November's
+ *            joiners, October about October's, September about
+ *            September's): retention never chosen, or a rate set without a
+ *            probation date
  *   'ended'  a rate is set but probation is over, so nothing is taken
- *   null     nothing to show
+ *   null     nothing to show (earlier joiners never decided are asked in
+ *            their own joining month and flagged NOT FILLED in the Master
+ *            Report's Retention & Probation sheet)
  * `retention` is retentionFor's result plus probationEnd; `prev` is last
- * month's payslip retention { amount, percent } or null.
+ * month's payslip retention { amount, percent } or null — only a hint now.
  */
 export function retentionReview({ emp, retention, prev = null, year, month, decided = false }) {
-  const monthEnd = monthEndDate(year, month);
   const { state, probationEnd } = retention;
   if (state === 'active') return { group: 'taken' };
-  if (state === 'no-date') return { group: 'needs', reason: 'Rate set but no probation end date — nothing is taken until the date is filled' };
   if (state === 'closed') {
     return { group: 'ended', reason: `Probation completed ${fmtYmd(probationEnd)}` };
   }
+  // Needs: only this payroll month's joiners.
+  const join = emp?.join_date;
+  if (!join || join < `${year}-${pad(month + 1)}-01` || join > monthEndDate(year, month)) return null;
+  if (state === 'no-date') return { group: 'needs', reason: 'Rate set but no probation end date — nothing is taken until the date is filled' };
   // HR chose None on purpose (retention_set_at) — nothing to ask.
   if (decided) return null;
-  // HR never chose.
-  if (prev && num(prev.amount) > 0) {
-    const amount = `₹${Math.round(num(prev.amount)).toLocaleString('en-IN')}`;
-    return { group: 'needs', reason: `${num(prev.percent) ? `${num(prev.percent)}% ` : ''}(${amount}) was taken last month, none is set now`, prevPercent: num(prev.percent) };
-  }
-  if (probationEnd && probationEnd > monthEnd) {
-    return { group: 'needs', reason: `On probation till ${fmtYmd(probationEnd)}, retention not filled — pick None / 5% / 10%` };
-  }
-  const join = emp?.join_date;
-  if (join && join <= monthEnd) {
-    const prevMonthStart = month === 0 ? `${year - 1}-12-01` : `${year}-${pad(month)}-01`;
-    if (join >= prevMonthStart) return { group: 'needs', reason: `New joiner (${fmtYmd(join)}), no retention set` };
-  }
-  return null;
+  const hint = prev && num(prev.amount) > 0
+    ? ` (${num(prev.percent) ? `${num(prev.percent)}%, ` : ''}₹${Math.round(num(prev.amount)).toLocaleString('en-IN')} taken last month)`
+    : '';
+  return {
+    group: 'needs',
+    reason: `Joined ${fmtYmd(join)}${probationEnd ? `, on probation till ${fmtYmd(probationEnd)}` : ''} — retention not filled, pick None / 5% / 10%${hint}`,
+    ...(hint ? { prevPercent: num(prev.percent) } : {}),
+  };
 }
 
 /** Whether an advance may be given: the employee must have completed one year. */
@@ -429,7 +579,7 @@ export function actualGrossDiff(gross, actualGross, ratio) {
  * for part lines stored before 12 Nov 2026).
  */
 export function raniwalaPartPay({
-  gross, paidDays, monthDays, pfOn = true, esicOn = true, pfRule = 'new', otPay = 0, otHours = 0, actualGross = 0,
+  gross, paidDays, monthDays, pfOn = true, esicOn = true, esicForce = false, pfRule = 'new', otPay = 0, otHours = 0, actualGross = 0,
 }) {
   const structure = raniwalaStructure(gross);
   const days = Math.max(0, num(paidDays));
@@ -451,10 +601,21 @@ export function raniwalaPartPay({
     esicOn,
     pfRule: rule.key,
     pf: pfOn ? raniwalaPf(basic, 1, rule.basicCeiling) : { capped: false, employee: 0, employer: 0 },
-    esic: esicOn ? raniwalaEsic(structure.basic, basic) : { applicable: false, employee: 0, employer: 0 },
+    esic: esicOn ? raniwalaEsic(structure.basic, basic, esicForce) : { applicable: false, employee: 0, employer: 0 },
     actualGross: actualGrossDiff(structure.gross, actualGross, ratio) ? num(actualGross) : 0,
     diff: actualGrossDiff(structure.gross, actualGross, ratio),
   };
+}
+
+/**
+ * A monthly_incentives row (Payroll › Incentive) is paid in `month`
+ * (0-indexed) of `year`: from its start month until the last month HR left
+ * on it when removing it (to_year / to_month), or for good.
+ */
+export function incentiveActiveIn(row, year, month) {
+  const ym = year * 12 + month;
+  if (ym < num(row.from_year) * 12 + num(row.from_month) - 1) return false;
+  return row.to_year == null || ym <= num(row.to_year) * 12 + num(row.to_month) - 1;
 }
 
 /**
@@ -469,6 +630,12 @@ export function raniwalaPartPay({
  *   probationEnd  probationEndDate(emp, settings)
  *   otPay/otHours approved overtime for the month
  *   additions     this month's salary_additions rows (arrear, incentive, dues…)
+ *   incentives    the employee's monthly_incentives rows paid this month
+ *                 (incentiveActiveIn). Each is an "Incentive" arrear of
+ *                 amount × paid days ÷ month days — the paid days after HR's
+ *                 late deduction, like the salary (HR, 26 Nov 2026). Its `id`
+ *                 is null (no salary_additions row) and `incentiveId` points
+ *                 at the monthly_incentives row.
  *   advances      the employee's Active advances; one whose skip_months has
  *                 this month takes no instalment (its balance moves on a month)
  *   parts         a month paid in two runs: each run's raniwalaPartPay result,
@@ -480,6 +647,8 @@ export function raniwalaPartPay({
  *                 cut and the slip shows the days' pay as "Late Deduction"
  *                 (actual gross per day where one is set). Not in a two-run month.
  *   presentDays   days actually attended, stored for the slip / Run Payroll only
+ *   uan           a UAN is on file (hasUan(emp)) — PF stays on except in a
+ *                 month HR switched off (raniwalaPfStatus)
  *
  * Order of deductions: PF, ESIC and Retention come off first, then HR's own
  * deduction entries, then TDS, then the advance instalment. TDS and the
@@ -498,14 +667,18 @@ export function raniwalaPartPay({
 export function calcRaniwalaPay({
   gross, paidDays, monthDays, year, month, actualGross = 0,
   settings = null, probationEnd = null,
-  otPay = 0, otHours = 0, additions = [], advances = [], parts = null,
-  lateDays = 0, presentDays = null,
+  otPay = 0, otHours = 0, additions = [], incentives = [], advances = [], parts = null,
+  lateDays = 0, presentDays = null, uan = false, ctc = null,
 }) {
   const structure = raniwalaStructure(gross);
-  const pfOn = raniwalaPfMandatory(gross, year, month) || settings?.pf_applicable !== false;
-  // ESIC follows the Basic alone (below Rs.21,000 = always on): no tick.
-  const esicOn = true;
-  const pieces = parts || [raniwalaPartPay({ gross, paidDays, monthDays, pfOn, esicOn, otPay, otHours, actualGross })];
+  const pfStatus = raniwalaPfStatus({ gross, uan, settings, year, month, ctc });
+  const pfOn = pfStatus.on;
+  // ESIC follows the Basic alone (Rs.21,000 or less = on), unless HR set a
+  // Yes / No on a Master Report import (raniwalaEsicStatus).
+  const esicStatus = raniwalaEsicStatus({ gross, settings, year, month });
+  const esicSheet = esicStatus.reason === 'sheet-on' || esicStatus.reason === 'sheet-off';
+  const esicOn = esicSheet ? esicStatus.on : true;
+  const pieces = parts || [raniwalaPartPay({ gross, paidDays, monthDays, pfOn, esicOn, esicForce: esicStatus.force, otPay, otHours, actualGross })];
   const total = (pick) => pieces.reduce((s, p) => s + pick(p), 0);
   const split = !!parts;
 
@@ -548,6 +721,25 @@ export function calcRaniwalaPay({
       amount: Math.round(num(a.amount)),
       remark: a.reason || '',
     }));
+  // HR's late deduction days come off the paid days (taken further down).
+  const lateCut = split ? 0 : Math.min(Math.max(0, num(lateDays)), days);
+  if (!fromSheet) {
+    const incentiveDays = Math.max(0, days - lateCut);
+    incentives.forEach((i) => {
+      const full = Math.round(num(i.amount));
+      const amount = monthDays ? Math.round((full * incentiveDays) / monthDays) : 0;
+      if (amount <= 0) return;
+      const span = incentiveDays === monthDays ? 'full month' : `${incentiveDays} of ${monthDays} days`;
+      arrears.push({
+        id: null,
+        incentiveId: i.id,
+        name: 'Incentive',
+        category: 'earning',
+        amount,
+        remark: `${i.remark ? `${i.remark}, ` : ''}${full.toLocaleString('en-IN')}/month, ${span}`,
+      });
+    });
+  }
   arrears.filter((a) => a.category === 'earning').forEach((a) => {
     earnings.push({ name: a.name, amount: a.amount, remark: a.remark });
   });
@@ -581,7 +773,6 @@ export function calcRaniwalaPay({
   }
   // A day's pay is what the employee is paid for a day: the actual gross
   // where one is set, never more than the Basic + HRA earned (less the Adj).
-  const lateCut = split ? 0 : Math.min(Math.max(0, num(lateDays)), days);
   const lateAmount = lateCut > 0
     ? Math.min(Math.round(((paidOnActual || structure.gross) * lateCut) / monthDays), Math.max(0, earnedGross - diff))
     : 0;
@@ -650,7 +841,10 @@ export function calcRaniwalaPay({
     pf,
     esic,
     pfApplicable: pieces.some((p) => p.pfOn),
+    // The month's PF rule (a two-run month's parts carry their own ticks).
+    pfStatus,
     esicApplicable: pieces.some((p) => p.esicOn),
+    esicStatus,
     retention: { ...retention, amount: retentionAmount, probationEnd },
     tds,
     advanceLines,
@@ -701,7 +895,16 @@ export function raniwalaSlipDetails(pay, { emp, settings }) {
     empCode: emp?.employee_id || '',
     fatherName: settings?.father_name || '',
     joinDate: emp?.join_date || null,
+    // The month's CTC (emp is loaded as of the payroll month, withSalariesAsOf),
+    // kept on the slip so a later salary change never alters it. slip_ctc is
+    // the same CTC, never blanked by a revision saved without one (2 Dec 2026).
+    ...((emp?.slip_ctc ?? emp?.salary_ctc) != null ? { ctc: num(emp.slip_ctc ?? emp.salary_ctc) } : {}),
+    // An increment taking effect this month, shown on the slip (2 Dec 2026).
+    ...(emp?.salary_increment ? { increment: emp.salary_increment } : {}),
     ...slipBankDetails(emp, pay.pfApplicable, pay.esic.applicable),
+    // Why PF / ESIC is on or off this month, for the salary sheet (26 Nov 2026).
+    ...(pay.pfStatus ? { pfReason: pay.parts ? 'Ticked per part (two-run month)' : statutoryReasonText(pay.pfStatus, PF_STATUS_TEXT) } : {}),
+    ...(pay.esicStatus ? { esicReason: statutoryReasonText(pay.esicStatus, ESIC_STATUS_TEXT) } : {}),
     paidDays: pay.paidDays,
     monthDays: pay.monthDays,
     ...(pay.presentDays != null ? { presentDays: pay.presentDays } : {}),

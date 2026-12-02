@@ -12,7 +12,7 @@ import { fetchApprovedLeavesForMonth, fetchLeaveSandwichDays } from '@/services/
 import { listLeaveTypes } from '@/services/leaveLedgerService';
 import { fetchPayrollMonthInputs, fetchMonthPayslipDays, savePayrollMonthInputs, subscribePayrollMonthInputs } from '@/services/payrollMonthInputsService';
 import { calendarPaidDays } from '@/lib/paidDays';
-import { dateStr, todayStr, monthLabel, fullName, scopedToOutlet, isRaniwalaHrLogin, isRaniwalaTenant, isHrSupport } from '@/lib/helpers';
+import { dateStr, todayStr, monthLabel, fullName, scopedToOutlet, isRaniwalaNonPayrollLogin, isRaniwalaTenant, isHrSupport } from '@/lib/helpers';
 
 // Days either side of the month the sandwich rule looks at (same as Run Payroll).
 const EDGE_DAYS = 3;
@@ -62,6 +62,9 @@ export default function LowAttendancePage() {
   // HR (not HR Support, which has no payroll) sets paid days right here — the
   // same saved figure as Run Payroll's Paid Days / Late Deduction boxes.
   const canEdit = profile?.role === 'admin' && !isHrSupport(profile);
+  // Attendance paid days next to the final figure: full HR only. HR Support
+  // sees what is paid; a gap is HR's to settle (Difference › Attendance Difference).
+  const showAttendance = !isHrSupport(profile);
   const { outlets, outletProfileIds, ready: outletsReady } = useOutletView();
   const months = useMemo(recentMonths, []);
   const [monthKey, setMonthKey] = useState(`${months[0].year}-${months[0].month}`);
@@ -113,8 +116,8 @@ export default function LowAttendancePage() {
       const slips = slipsRes.data || {};
 
       const emps = scopedToOutlet(empsRes.data || [], outletProfileIds, 'id')
-        // The HR logins are not paid; nobody who joins after the month.
-        .filter((e) => !isRaniwalaHrLogin(e) && !(e.join_date && e.join_date > monthEnd));
+        // The HR and Management logins are not paid; nobody who joins after the month.
+        .filter((e) => !isRaniwalaNonPayrollLogin(e) && !(e.join_date && e.join_date > monthEnd));
       const built = emps.map((emp) => {
         const r = calendarPaidDays({
           year, month, emp, tenant, outlet: outletById[emp.outlet_id],
@@ -264,9 +267,11 @@ export default function LowAttendancePage() {
       'Unpaid Days': r.unpaidDays,
       'Unpaid Dates': datesText(r.unpaidDates),
       'Unpaid Weekly Offs / Holidays': r.unpaidOffDays,
-      'Paid Days (attendance)': r.attendancePaid,
-      'HR Paid Days': r.hrPaid ?? '',
-      'HR Late Days': r.hrLate ?? '',
+      ...(showAttendance ? {
+        'Paid Days (attendance)': r.attendancePaid,
+        'HR Paid Days': r.hrPaid ?? '',
+        'HR Late Days': r.hrLate ?? '',
+      } : {}),
       'Paid Days (final)': r.finalPaid,
       'Paid Days From': r.source,
       Note: r.neverPresent ? 'No present day — only paid leave is paid' : '',
@@ -385,7 +390,7 @@ export default function LowAttendancePage() {
                   <th style={{ textAlign: 'right' }} title="Days the employee came in: Present / Late = 1, Half Day = ½ (worked weekly offs count; leave does not). Hover a number for the dates.">Present Days</th>
                   <th style={{ textAlign: 'right' }} title="Every day NOT paid this month: no punch / Absent, Mispunch, Pending Approval, unpaid leave, half of a Half Day, days before joining / after exit — plus the Unpaid Offs. Paid days = days in month − Unpaid Days. Hover a number for the dates.">Unpaid Days</th>
                   <th style={{ textAlign: 'right' }} title="The weekly offs (Sundays) and holidays inside Unpaid Days: not paid because of the sandwich rule (no punch on both sides) or because the employee has no present day in the month. Hover a number for the dates.">Unpaid Offs</th>
-                  <th style={{ textAlign: 'right' }} title="Paid days worked out from attendance, before any late deduction">Paid Days (attendance)</th>
+                  {showAttendance && <th style={{ textAlign: 'right' }} title="Paid days worked out from attendance, before any late deduction">Paid Days (attendance)</th>}
                   <th style={{ textAlign: 'right' }} title="What the employee is paid for — the payslip, else HR's figure on Run Payroll less late days, else attendance. The employee sees this figure on My Attendance and in the app.">Paid Days (final)</th>
                   <th>From</th>
                   {canEdit && <th style={{ width: 1 }} />}
@@ -412,7 +417,7 @@ export default function LowAttendancePage() {
                     <td style={{ textAlign: 'right' }}>
                       <span style={HOVER_NUM} title={datesTitle(`Unpaid weekly offs / holidays of ${fullName(r.emp)}`, r.unpaidOffDates)}>{fmtDays(r.unpaidOffDays)}</span>
                     </td>
-                    <td style={{ textAlign: 'right' }}>{fmtDays(r.attendancePaid)}<span style={{ color: 'var(--text-muted)', fontSize: 11 }}> / {r.daysCounted}</span></td>
+                    {showAttendance && <td style={{ textAlign: 'right' }}>{fmtDays(r.attendancePaid)}<span style={{ color: 'var(--text-muted)', fontSize: 11 }}> / {r.daysCounted}</span></td>}
                     {editing?.id === r.emp.id ? (
                       <td style={{ textAlign: 'right' }}>
                         <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end', alignItems: 'center', flexWrap: 'wrap' }}>
@@ -442,7 +447,7 @@ export default function LowAttendancePage() {
                     ) : (
                       <td style={{ textAlign: 'right', fontWeight: 700, color: 'var(--success)' }}>
                         {fmtDays(r.finalPaid)}
-                        {r.source === 'Set by HR' && r.hrLate ? (
+                        {showAttendance && r.source === 'Set by HR' && r.hrLate ? (
                           <div style={{ fontSize: 11, fontWeight: 400, color: 'var(--text-muted)' }}>
                             {fmtDays(r.hrPaid ?? r.attendancePaid)} − {fmtDays(r.hrLate)} late
                           </div>

@@ -1,5 +1,6 @@
 import { supabase } from '@/lib/supabase';
 import { salaryMapAsOf } from '@/lib/salaryAsOf';
+import { slipSalaryForMonth } from '@/lib/salaryIncrements';
 
 // Employee salary (monthly gross, CTC, actual gross, and the Gross Advance =
 // gross - actual gross, a generated column from 20261019_2) lives in
@@ -67,7 +68,7 @@ export async function fetchIncrementData(tenantId) {
   const [rev, people] = await Promise.all([
     fetchTenantSalaryRevisions(tenantId),
     supabase.from('profiles')
-      .select('id, first_name, middle_name, last_name, employee_id, department, designation, division, outlet_id, join_date, status, role')
+      .select('id, first_name, middle_name, last_name, employee_id, essl_employee_code, department, designation, division, outlet_id, join_date, status, role')
       .eq('tenant_id', tenantId).neq('role', 'superadmin'),
   ]);
   return { data: { revisions: rev.data || [], people: people.data || [] }, error: rev.error || people.error };
@@ -101,7 +102,20 @@ export async function withSalariesAsOf(tenant, res, onDate) {
     fetchTenantSalaryRevisions(tenant.id),
   ]);
   const monthMap = history?.length ? salaryMapAsOf(map, history, onDate) : map;
-  return { ...res, data: mergeSalaries(res.data, monthMap) };
+  const merged = mergeSalaries(res.data, monthMap);
+  if (!history?.length) return { ...res, data: merged };
+  // What the month's payslip shows: its CTC (`slip_ctc`) and an increment
+  // that takes effect in the month (`salary_increment`), see slipSalaryForMonth.
+  const byProfile = {};
+  history.forEach((h) => { (byProfile[h.profile_id] ||= []).push(h); });
+  return {
+    ...res,
+    data: merged.map((r) => {
+      if (!map?.[r.id] && !byProfile[r.id]) return r;
+      const { ctc, increment } = slipSalaryForMonth(byProfile[r.id], map?.[r.id] || null, onDate.slice(0, 7));
+      return { ...r, slip_ctc: ctc, salary_increment: increment };
+    }),
+  };
 }
 
 /**

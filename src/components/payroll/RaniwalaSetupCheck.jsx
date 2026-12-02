@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
-import { fullName, isRaniwalaHrLogin } from '@/lib/helpers';
+import { fullName, isRaniwalaNonPayrollLogin } from '@/lib/helpers';
 import { fmtYmd } from '@/lib/raniwalaPayroll';
 
 const muted = { color: 'var(--text-muted)' };
@@ -50,7 +50,7 @@ export default function RaniwalaSetupCheck({ gaps }) {
  */
 export function raniwalaSetupGaps({ employees, attendance, esslCodes, monthStart, monthEnd, today }) {
   // HR's own logins (no EMP code, role admin) are not staff to be paid.
-  const staff = employees.filter((e) => !isRaniwalaHrLogin(e));
+  const staff = employees.filter((e) => !isRaniwalaNonPayrollLogin(e));
   const withAtt = new Set(attendance.map((a) => a.profile_id));
   const started = monthStart <= today;
   const inMonth = (e) => (!e.join_date || e.join_date <= monthEnd) && (!e.exit_date || e.exit_date >= monthStart);

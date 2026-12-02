@@ -6,7 +6,7 @@ import { useOutletView } from '@/context/OutletViewContext';
 import { listSalaryAdditionsNamed, createSalaryAddition, deleteSalaryAddition } from '@/services/salaryAdditionsService';
 import { listPayrollEmployees } from '@/services/employeeService';
 import { fetchPayslipProfileIds } from '@/services/payrollService';
-import { fmt, fullName, monthLabel, scopedToOutlet, isRaniwalaHrLogin } from '@/lib/helpers';
+import { fmt, fullName, monthLabel, scopedToOutlet, isRaniwalaNonPayrollLogin } from '@/lib/helpers';
 import * as XLSX from 'xlsx';
 
 const muted = { color: 'var(--text-muted)' };
@@ -27,8 +27,8 @@ const signed = (r) => (r.category === 'deduction' ? -1 : 1) * Number(r.amount ||
  * Difference › Arrears (Raniwala): HR picks a payroll month and adds an
  * arrear per employee, to add (pay) or deduct. Each one is a salary_additions
  * row ("Arrear", earning or deduction, Approved) due in that month, so that
- * month's payroll run folds it in — the salary sheet's ARREAR / INCENTIVE (+/-)
- * column (minus for a deduction) and an "Arrear" line under the payslip's
+ * month's payroll run folds it in — the salary sheet's ARREAR / INCENTIVE (+)
+ * column (ARREAR DEDUCTION for a deduction) and an "Arrear" line under the payslip's
  * earnings or deductions — and is marked Paid once the run is processed. A month already processed for
  * the employee needs its payroll reverted and run again to pick it up.
  */
@@ -56,7 +56,7 @@ export default function ArrearsTab() {
         fetchPayslipProfileIds(tenant.id, month, year),
       ]);
       if (empRes.error || addRes.error) showToast('Could not load: ' + (empRes.error || addRes.error).message, 'error');
-      setEmployees(scopedToOutlet(empRes.data, outletProfileIds, 'id').filter((e) => !isRaniwalaHrLogin(e)));
+      setEmployees(scopedToOutlet(empRes.data, outletProfileIds, 'id').filter((e) => !isRaniwalaNonPayrollLogin(e)));
       setRows(scopedToOutlet(addRes.data, outletProfileIds));
       setProcessed(slipRes.data);
     } finally {
@@ -142,7 +142,7 @@ export default function ArrearsTab() {
       <div className="card" style={{ marginBottom: 16 }}>
         <div style={{ padding: '12px 20px', fontSize: 13 }}>
           An arrear here is added to (paid) or deducted from the picked month&apos;s payroll: it shows in the employee&apos;s
-          ARREAR / INCENTIVE (+/-) column of the salary sheet (minus for a deduction) and as &quot;Arrear&quot; under the
+          ARREAR / INCENTIVE (+) column of the salary sheet (ARREAR DEDUCTION for a deduction) and as &quot;Arrear&quot; under the
           payslip&apos;s earnings or deductions. The remark is for HR only.
         </div>
       </div>

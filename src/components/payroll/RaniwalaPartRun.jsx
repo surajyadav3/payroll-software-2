@@ -3,7 +3,7 @@ import * as XLSX from 'xlsx';
 import Modal from '@/components/Modal';
 import { showToast } from '@/components/Toast';
 import { fmt, getInitials, getAvatarColor, fullName } from '@/lib/helpers';
-import { RANIWALA_RULES, RANIWALA_LABELS, slipBankDetails } from '@/lib/raniwalaPayroll';
+import { RANIWALA_RULES, RANIWALA_LABELS, slipBankDetails, raniwalaShownCtc } from '@/lib/raniwalaPayroll';
 import RaniwalaPayslip from './RaniwalaPayslip';
 
 const muted = { color: 'var(--text-muted)' };
@@ -114,7 +114,7 @@ export default function RaniwalaPartRun({
               : <span className="badge badge-warning">Not run</span>}
           </div>
           <div style={small}>
-            {ruleText}. Tick or untick PF for any employee. ESIC is automatic from the Basic (full-month Basic below {fmt(RANIWALA_RULES.esicBasicLimit)}), no switch. Days are out of the month&apos;s {monthDays}.
+            {ruleText}. PF is compulsory for a full-month Basic of {fmt(RANIWALA_RULES.pfBasicCeiling)} or less; above it, tick or untick PF. ESIC is automatic from the Basic (full-month Basic of {fmt(RANIWALA_RULES.esicBasicLimit)} or less), no switch. Days are out of the month&apos;s {monthDays}.
             Retention, arrear, TDS and advance come off once, on the final payslip.
           </div>
         </div>
@@ -246,7 +246,7 @@ export default function RaniwalaPartRun({
           <Modal show onClose={() => setSlipRow(null)} width="620px"
             title={`Part ${part.part} payslip · ${part.label} (${part.rule.label})`}
             footer={<button className="btn btn-outline" onClick={() => setSlipRow(null)}>Close</button>}>
-            <RaniwalaPayslip slip={slip} breakdown={breakdown} ctc={slipRow.emp.salary_ctc} companyName={companyName} monthText={`${part.label} ${part.fromDate.slice(0, 4)} · part ${part.part} of the month`} />
+            <RaniwalaPayslip slip={slip} breakdown={breakdown} ctc={raniwalaShownCtc(slipRow.emp.salary_ctc, breakdown.raniwala, Number(part.fromDate.slice(0, 4)), Number(part.fromDate.slice(5, 7)) - 1)} companyName={companyName} monthText={`${part.label} ${part.fromDate.slice(0, 4)} · part ${part.part} of the month`} />
             <div style={{ ...small, marginTop: 10 }}>
               {run ? 'As run.' : 'Not run yet — figures can still change.'} Retention, arrear, TDS and advance are not in a part; they come off once on the final September payslip.
             </div>

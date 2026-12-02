@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { showToast } from '@/components/Toast';
 import { fmt, todayStr } from '@/lib/helpers';
+import { leaveTypeOn } from '@/lib/paidDays';
 import { listLeaveWorkedDays, decideLeaveWorkedDay } from '@/services/leaveWorkedDayService';
 
 const VIEWS = [
@@ -14,6 +15,39 @@ const NOT_WORKED = ['Absent', 'Mispunch', 'Pending Approval', 'Leave'];
 const HALF_LABEL = { first_half: 'Half day · first half', second_half: 'Half day · second half' };
 
 const hoursText = (h) => `${Number(h || 0).toFixed(2).replace(/\.?0+$/, '')} h`;
+
+// Tags for punches that did not come from the office biometric device.
+const SOURCE_TAG = {
+  app: { label: 'Mobile', icon: 'fa-mobile-screen-button', cls: 'badge-warning', title: 'Punched on the mobile app, not the office biometric device' },
+  manual: { label: 'HR entry', icon: 'fa-user-pen', cls: 'badge-info', title: 'Entered by HR, not punched by the employee' },
+};
+
+// One punch per line. App punches get a "Mobile" tag and HR-typed punches an
+// "HR entry" tag, so HR can tell a punch from home apart from one on the
+// office biometric device; biometric punches stay plain. punch_list arrives
+// from 20261130_1; before that, only the plain text.
+function PunchList({ row }) {
+  const list = Array.isArray(row.punch_list) ? row.punch_list : null;
+  if (!list) return row.punches || '—';
+  if (list.length === 0) return '—';
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+      {list.map((p, i) => {
+        const tag = SOURCE_TAG[p.source];
+        return (
+          <div key={i} style={{ whiteSpace: 'nowrap', display: 'flex', alignItems: 'center', gap: 6 }}>
+            {tag && (
+              <span className={`badge ${tag.cls}`} style={{ padding: '1px 6px', fontSize: 10.5 }} title={tag.title}>
+                <i className={`fas ${tag.icon}`} style={{ marginRight: 4 }} />{tag.label}
+              </span>
+            )}
+            <span>{p.time} {p.type}</span>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
 
 function DecisionBadge({ row }) {
   if (row.status === 'pending') return <span className="badge badge-warning">Waiting for HR</span>;
@@ -116,13 +150,13 @@ export default function LeaveWorkedDaysCard() {
                   </td>
                   <td style={{ fontSize: 12.5 }}>{fmt.date(row.date)}</td>
                   <td style={{ fontSize: 12.5 }}>
-                    <div>{row.leave_type || 'Leave'}</div>
+                    <div>{leaveTypeOn(row, row.date) || 'Leave'}</div>
                     {row.half_day && <div style={{ fontSize: 11, fontWeight: 600 }}>{HALF_LABEL[row.half_day]}</div>}
                     <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                       {fmt.date(row.start_date)}{row.end_date !== row.start_date && <> – {fmt.date(row.end_date)}</>}
                     </div>
                   </td>
-                  <td style={{ fontSize: 12.5 }}>{row.punches || '—'}</td>
+                  <td style={{ fontSize: 12.5 }}><PunchList row={row} /></td>
                   <td>
                     <span className={`badge ${worked ? 'badge-success' : 'badge-warning'}`}>{row.attendance_status || '—'}</span>
                     <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>{hoursText(row.total_hours)}</div>

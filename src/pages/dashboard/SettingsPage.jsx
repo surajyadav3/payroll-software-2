@@ -4,6 +4,7 @@ import { useNavigate } from 'react-router-dom';
 import Header from '@/components/Header';
 import Modal from '@/components/Modal';
 import NotificationChannelsCard from '@/components/NotificationChannelsCard';
+import SandwichExemptDates from '@/components/SandwichExemptDates';
 import { showToast } from '@/components/Toast';
 import { useAuth } from '@/context/AuthContext';
 import { useFeatures } from '@/context/FeatureContext';
@@ -814,6 +815,9 @@ export default function SettingsPage() {
                   absent days it is unpaid too (absent Sat + Sun + Mon = 3 absent). A holiday is always paid:
                   absent Thu + holiday Fri + absent Sat = 2 absent.
                 </div>
+                {tenant?.sandwich_rule_enabled && (
+                  <SandwichExemptDates dates={tenant.sandwich_exempt_dates || []} onChanged={refreshProfile} />
+                )}
               </div>
 
               <div className="form-group">

@@ -9,6 +9,8 @@ import { fetchMyLeaveBalances } from '@/services/leaveLedgerService';
 import { listMyLeaveRequests } from '@/services/leaveService';
 import { listMyRegularizeRequests } from '@/services/attendanceService';
 import { requestHalfDayLabel } from '@/lib/halfDayLeave';
+import { leaveTypeOn } from '@/lib/paidDays';
+import { useMonthPaidDays, paidDaysBox } from '@/hooks/useMonthPaidDays';
 import {
   fmt, fullName, getInitials, getAvatarColor, dateStr, todayStr, monthLabel, comparePunches, fmtPunchTime12,
   getTenantWeeklyOffDays, holidayForEmployee, raniwalaPayableOtHours, regularizeMinDate, isRaniwalaTenant,
@@ -79,7 +81,7 @@ function makeDayKind(tenant, data, today) {
     const leave = data.leaves.find((l) => l.profile_id === m.id && inRange(ds, l.start_date, l.end_date));
     if (leave) {
       const half = requestHalfDayLabel(leave);
-      return { kind: leave.status === 'Approved' ? 'leave' : 'leave-pending', title: `${leave.leave_type}${half ? ` — ${half}` : ''} (${leave.status})`, att };
+      return { kind: leave.status === 'Approved' ? 'leave' : 'leave-pending', title: `${leaveTypeOn(leave, ds)}${half ? ` — ${half}` : ''} (${leave.status})`, att };
     }
     if (data.wfh.some((w) => w.profile_id === m.id && inRange(ds, w.from_date, w.to_date))) return { kind: 'wfh', title: 'Work from home', att };
     const offDays = getTenantWeeklyOffDays(tenant, outletById.get(m.outlet_id), m);
@@ -378,11 +380,21 @@ function MemberView({ member, onBack }) {
     const outlet = month.outlets.find((o) => o.id === member.outlet_id);
     const offDays = getTenantWeeklyOffDays(tenant, outlet, member);
     return month.attendance.reduce((sum, a) =>
-      sum + raniwalaPayableOtHours(a.total_hours, offDays.includes(new Date(`${a.date}T00:00:00`).getDay())), 0);
+      sum + raniwalaPayableOtHours(a.total_hours, offDays.includes(new Date(`${a.date}T00:00:00`).getDay()), a.half_leave_work, a.after_shift_hours), 0);
   }, [raniwala, member, month, tenant]);
 
+  // Paid Days for the month, the same figure the member sees on My Attendance
+  // (payslip, else HR's Run Payroll days, else attendance). Raniwala only;
+  // days, never an amount (month_paid_days answers for the L1's own people, 20261122_1).
+  const memberOutlet = useMemo(
+    () => month?.outlets.find((o) => o.id === member.outlet_id) || null,
+    [month, member.outlet_id],
+  );
+  const monthPay = useMonthPaidDays({ tenant, employee: member, outlet: memberOutlet, year: ym.y, month: ym.m });
+  const paidBox = paidDaysBox(monthPay, { forOther: true });
+
   const minRegDate = regularizeMinDate(tenant);
-  const regOn = (ds) => (extra?.regs || []).find((r) => r.date === ds && (r.status === 'Pending' || r.status === 'Approved'));
+  const regOn =(ds) => (extra?.regs || []).find((r) => r.date === ds && (r.status === 'Pending' || r.status === 'Approved'));
   const pendingRegs = (extra?.regs || []).filter((r) => r.status === 'Pending').length;
 
   const openRegularize = (ds, att) => {
@@ -487,6 +499,18 @@ function MemberView({ member, onBack }) {
                 </span>
               ))}
             </div>
+            {paidBox && (
+              <div
+                title={paidBox.title}
+                style={{ display: 'flex', alignItems: 'baseline', gap: 10, flexWrap: 'wrap', padding: '10px 16px', borderBottom: '1px solid var(--border-light)' }}
+              >
+                <span style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: 0.3 }}>
+                  {paidBox.label}
+                </span>
+                <span style={{ fontSize: 20, fontWeight: 800, color: 'var(--success)' }}>{paidBox.value}</span>
+                {paidBox.note && <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>{paidBox.note}</span>}
+              </div>
+            )}
             <div className="table-wrap">
               <table>
                 <thead>

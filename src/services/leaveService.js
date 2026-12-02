@@ -4,6 +4,7 @@ import { getFirstApproverRole } from './approvalService';
 import { notifyProfiles, notifyRoles, withHrRole, getRequesterLabel } from './notificationService';
 import { l1RequestLeave } from './l1Service';
 import { leaveDays } from '@/lib/halfDayLeave';
+import { leaveTypeLabel } from '@/lib/paidDays';
 import { dateStr } from '@/lib/helpers';
 
 /**
@@ -206,7 +207,7 @@ async function runLeaveApprovalOutcome(leave, id, approverId, status) {
     await notifyProfiles(leave.tenant_id, [leave.profile_id], {
       type: `leave_request_${status.toLowerCase()}`,
       title: `Leave request ${status}`,
-      body: `Your ${leave.leave_type || ''} leave request was ${status.toLowerCase()}.`,
+      body: `Your ${leaveTypeLabel(leave)} leave request was ${status.toLowerCase()}.`,
       linkKey: 'leave_requests',
       actorId: approverId,
       relatedId: id,
@@ -294,6 +295,78 @@ export async function decideLeaveStage(id, stage, decision, approverId) {
 }
 
 /**
+ * HR changes an APPROVED leave (20261113_1 hr_change_approved_leave):
+ * action 'cancel' = status Cancelled + the deducted balance (and any
+ * sandwich-rule day) given back; 'edit' = new type / dates / half day, the
+ * balance re-deducted for the new version. The DB also frees / re-marks the
+ * attendance days and notifies the employee. `note` is required (they see it).
+ * Returns { data: { status, message, changes }, error }.
+ */
+export async function hrChangeApprovedLeave(id, action, note, edit = {}) {
+  const { data, error } = await supabase.rpc('hr_change_approved_leave', {
+    p_leave_request_id: id,
+    p_action: action,
+    p_note: note,
+    p_leave_type: edit.leaveType ?? null,
+    p_start_date: edit.startDate ?? null,
+    p_end_date: edit.endDate ?? null,
+    p_half_day: edit.halfDay || null,
+  });
+  return { data, error };
+}
+
+/**
+ * HR sends a REJECTED leave back to Pending (20261121_7 hr_reopen_rejected_leave).
+ * Staged requests go back to the stage that rejected (skipped stages restored);
+ * the employee is notified with `note`. Returns { data: { status, current_stage, message }, error }.
+ */
+/**
+ * HR edits a CANCELLED leave (20261128_5): approve it again, as it was or as
+ * another type / dates / half (e.g. Earned Leave -> Misfortune Leave), or mark
+ * it rejected. `decision` 'Approved' | 'Rejected'; the employee is notified
+ * with `note`.
+ */
+export async function hrRestoreCancelledLeave(id, decision, note, edit = {}) {
+  const { data, error } = await supabase.rpc('hr_restore_cancelled_leave', {
+    p_leave_request_id: id,
+    p_decision: decision,
+    p_note: note,
+    p_leave_type: edit.leaveType ?? null,
+    p_start_date: edit.startDate ?? null,
+    p_end_date: edit.endDate ?? null,
+    p_half_day: edit.halfDay || null,
+  });
+  return { data, error };
+}
+
+export async function hrReopenRejectedLeave(id, note) {
+  const { data, error } = await supabase.rpc('hr_reopen_rejected_leave', {
+    p_leave_request_id: id,
+    p_note: note,
+  });
+  return { data, error };
+}
+
+/**
+ * HR files a special paid leave for an employee (20261128_2
+ * hr_apply_leave_for_employee): Own Marriage Leave (up to 2 days) or
+ * Misfortune Leave (1 day). It is approved at once, fully paid, and never
+ * touches Earned Leave; the employee is notified with `reason`.
+ * Returns { data: { id, label }, error }.
+ */
+export async function hrApplyLeaveForEmployee({ profileId, leaveType, startDate, endDate, halfDay, reason }) {
+  const { data, error } = await supabase.rpc('hr_apply_leave_for_employee', {
+    p_employee: profileId,
+    p_leave_type: leaveType,
+    p_start_date: startDate,
+    p_end_date: endDate || startDate,
+    p_half_day: halfDay || null,
+    p_reason: reason,
+  });
+  return { data, error };
+}
+
+/**
  * Which Raniwala stage (if any) `profile` may decide on `req` right now —
  * mirrors enforce_leave_dual_approval()'s own checks so the buttons only
  * show for the one person the DB will accept.
@@ -316,7 +389,7 @@ export function myLeaveStage(req, profile) {
  * `padDays` either side of it (the sandwich rule looks at the days around a
  * weekly off on the 1st / last day) — for Run Payroll's paid-days tally
  * (lib/paidDays).
- * `*`, not a column list: unpaid_days only exists once 20261011_2 is applied,
+ * `*`, not a column list: unpaid_days only exists once 20261115_5 is applied,
  * and naming a missing column fails the whole query.
  */
 export async function fetchApprovedLeavesForMonth(tenantId, month, year, padDays = 0) {
@@ -338,13 +411,32 @@ export async function fetchApprovedLeavesForMonth(tenantId, month, year, padDays
  * `paid` = whether a balance paid for it (leave_sandwich_days, 20261020_1).
  */
 export async function fetchLeaveSandwichDays(tenantId, month, year) {
+  return fetchLeaveSandwichDaysInRange(tenantId, dateStr(new Date(year, month, 1)), dateStr(new Date(year, month + 1, 0)));
+}
+
+/** The same rows over any date range ('YYYY-MM-DD', inclusive). */
+export async function fetchLeaveSandwichDaysInRange(tenantId, fromDate, toDate) {
   const { data, error } = await supabase
     .from('leave_sandwich_days')
     .select('profile_id, date, paid')
     .eq('tenant_id', tenantId)
-    .gte('date', dateStr(new Date(year, month, 1)))
-    .lte('date', dateStr(new Date(year, month + 1, 0)));
+    .gte('date', fromDate)
+    .lte('date', toDate);
   return { data: data || [], error };
+}
+
+/**
+ * HR takes a date range (inside one month) out of the sandwich rule, or puts
+ * it back (20261115_1). Out: tenants.sandwich_exempt_dates gains the dates and
+ * what the rule already charged there is undone (balance back + notice).
+ * Back in: the rule runs again for approved leaves around the dates.
+ * Returns { data: { exempt_dates, ... }, error }.
+ */
+export async function setSandwichExemptDates(fromDate, toDate, exempt) {
+  const { data, error } = await supabase.rpc('hr_set_sandwich_exempt_dates', {
+    p_from: fromDate, p_to: toDate, p_exempt: exempt,
+  });
+  return { data, error };
 }
 
 /**
@@ -363,7 +455,7 @@ export async function fetchEmployeeSandwichInputs(tenantId, profileId, fromDate,
       .eq('profile_id', profileId).eq('status', 'Approved')
       .lte('start_date', toDate).gte('end_date', fromDate),
     supabase.from('leave_types').select('name, is_paid').eq('tenant_id', tenantId),
-    supabase.from('leave_sandwich_days').select('date, paid')
+    supabase.from('leave_sandwich_days').select('date, paid, charged_leave_type')
       .eq('profile_id', profileId).gte('date', fromDate).lte('date', toDate),
   ]);
   const error = att.error || hols.error || leaves.error || types.error || rows.error;

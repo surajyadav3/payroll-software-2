@@ -8,7 +8,7 @@ import { setEmployeeSalary } from '@/services/employeeSalaryService';
 import { updateProfileDetailsAsHr } from '@/services/profileDetailsService';
 import { readSheets, planImport, writesFor } from '@/lib/reportImport';
 import { fmt, fullName, isRaniwalaTenant } from '@/lib/helpers';
-import { RANIWALA_RULES } from '@/lib/raniwalaPayroll';
+import { RANIWALA_RULES, raniwalaPfStatus, raniwalaEsicStatus, hasUan, withStatutorySwitch } from '@/lib/raniwalaPayroll';
 
 const small = { fontSize: 11, color: 'var(--text-muted)' };
 const ymdToDmy = (d) => (d ? String(d).slice(0, 10).split('-').reverse().join('/') : '');
@@ -45,13 +45,17 @@ export default function MasterReportImport({ show: open, onClose, tenant, employ
   const [picked, setPicked] = useState(() => new Set());
   const [allowRisky, setAllowRisky] = useState(false);
   const [salaryFrom, setSalaryFrom] = useState(() => `${todayIst().slice(0, 7)}-01`);
+  // Raniwala: PF / ESIC Yes / No from the sheet is saved from this month on
+  // and carries on to every later month (like retention till probation ends).
+  const [statutoryFrom, setStatutoryFrom] = useState(() => todayIst().slice(0, 7));
   const [applying, setApplying] = useState(false);
   const [done, setDone] = useState(null); // { ok, failed: [{ emp, error }] }
   const [showIgnored, setShowIgnored] = useState(false);
   const salaryPrivate = !!tenant?.salary_private;
+  const raniwala = isRaniwalaTenant(tenant);
 
   const reset = () => {
-    setFileName(''); setResult(null); setPicked(new Set()); setDone(null); setAllowRisky(false); setShowIgnored(false);
+    setFileName(''); setResult(null); setStatutoryFrom(todayIst().slice(0, 7)); setPicked(new Set()); setDone(null); setAllowRisky(false); setShowIgnored(false);
     if (fileRef.current) fileRef.current.value = '';
   };
   const close = () => { if (!applying) { reset(); onClose(); } };
@@ -79,6 +83,9 @@ export default function MasterReportImport({ show: open, onClose, tenant, employ
       if (extrasRes.error) throw extrasRes.error;
       if (settingsRes.error) throw settingsRes.error;
       const current = {};
+      // PF / ESIC as payroll takes them this month — what the sheet printed.
+      const [ty, tm] = todayIst().split('-').map(Number);
+      const at = { year: ty, month: tm - 1 };
       employees.forEach((e) => {
         const x = extrasRes.data[e.id] || {};
         const d = x.details || {};
@@ -89,11 +96,21 @@ export default function MasterReportImport({ show: open, onClose, tenant, employ
           maritalStatus: d.marital_status, bloodGroup: d.blood_group, nationality: d.nationality,
           personalEmail: d.personal_email, altPhone: d.work_number || d.residence_number,
           department: e.department, designation: e.designation, division: e.division, joinDate: e.join_date,
-          pan: x.pan, aadhar: x.aadhar, bankName: e.bank_name, bankAcc: e.bank_acc, ifsc: e.ifsc_code,
+          // Bank / UAN as saved now (fresh), not as the page loaded them.
+          pan: x.pan, aadhar: x.aadhar,
+          bankName: 'bank_name' in x ? x.bank_name : e.bank_name,
+          bankAcc: 'bank_acc' in x ? x.bank_acc : e.bank_acc,
+          ifsc: 'ifsc_code' in x ? x.ifsc_code : e.ifsc_code,
           gross: salaryPrivate ? e.ctc : null,
           salaryCtc: salaryPrivate ? e.salary_ctc : e.ctc,
           actualGross: e.actual_gross,
-          pfNumber: e.pf_number, esicNumber: x.esic_number,
+          pfNumber: 'pf_number' in x ? x.pf_number : e.pf_number, esicNumber: x.esic_number,
+          pfOn: raniwala
+            ? raniwalaPfStatus({ gross: Number(e.ctc) || 0, uan: hasUan(e), settings: settingsRes.data[e.id], ...at, ctc: e.salary_ctc }).on
+            : !!e.pf_enabled,
+          esicOn: raniwala
+            ? raniwalaEsicStatus({ gross: Number(e.ctc) || 0, settings: settingsRes.data[e.id], ...at }).on
+            : !!e.esic_enabled,
           otApplicable: !!e.overtime_applicable, compOffEligible: !!e.comp_off_eligible,
           probationMonths: e.probation_months, passport: x.passport_number,
           // Never decided = no value, so an imported "None" is recorded as HR's decision.
@@ -105,7 +122,7 @@ export default function MasterReportImport({ show: open, onClose, tenant, employ
         records, employees, current,
         opts: { salaryPrivate, payroll, defaultProbationMonths: isRaniwalaTenant(tenant) ? RANIWALA_RULES.probationMonths : 0 },
       });
-      setResult({ sheets: info, plan });
+      setResult({ sheets: info, plan, settings: settingsRes.data || {} });
       // Ticked by default: rows with a change and a name that matches.
       setPicked(new Set(plan.rows.filter((r) => r.items.length && !r.nameMismatch).map((r) => r.emp.id)));
     } catch (err) {
@@ -122,6 +139,7 @@ export default function MasterReportImport({ show: open, onClose, tenant, employ
   const changeCount = chosen.reduce((n, r) => n + usable(r).length, 0);
   const hasRisky = rows.some((r) => r.items.some((i) => i.risky));
   const hasSalary = chosen.some((r) => usable(r).some((i) => i.field.target === 'salary'));
+  const hasStatutory = raniwala && chosen.some((r) => usable(r).some((i) => i.field.target === 'statutory'));
   const ignored = useMemo(() => {
     const seen = new Map();
     (result?.sheets || []).forEach((s) => s.ignored.forEach((g) => {
@@ -139,23 +157,45 @@ export default function MasterReportImport({ show: open, onClose, tenant, employ
   const apply = async () => {
     if (!chosen.length) return;
     if (hasSalary && !salaryFrom) return showToast('Pick the date the salary changes apply from', 'error');
+    // Never from an earlier month: those months' salary, PF / ESIC and
+    // payslips stay as they were (user, 30 Nov 2026).
+    const monthStart = `${todayIst().slice(0, 7)}-01`;
+    if (hasSalary && salaryFrom < monthStart) return showToast('Salary changes cannot apply from before the 1st of this month', 'error');
+    if (hasStatutory && statutoryFrom < monthStart.slice(0, 7)) return showToast('PF / ESIC changes cannot apply from before this month', 'error');
+    if (hasStatutory && !/^\d{4}-\d{2}$/.test(statutoryFrom)) return showToast('Pick the month the PF / ESIC changes apply from', 'error');
     setApplying(true);
     const failed = [];
     let ok = 0;
     const one = async (r) => {
       const w = writesFor(usable(r), { salaryPrivate });
       const errs = [];
+      // PF / ESIC Yes / No. Raniwala: HR's decision from the month picked on,
+      // carried on to later months; a Yes also clears single months HR had
+      // switched PF off from then on. Other tenants: the employee's flags.
+      if ('pf' in w.statutory || 'esic' in w.statutory) {
+        if (raniwala) {
+          const cur = result?.settings?.[r.emp.id] || {};
+          if ('pf' in w.statutory) {
+            w.settings.pf_switches = withStatutorySwitch(cur.pf_switches, statutoryFrom, w.statutory.pf);
+            if (w.statutory.pf) w.settings.pf_off_months = (cur.pf_off_months || []).filter((k) => k < statutoryFrom);
+          }
+          if ('esic' in w.statutory) w.settings.esic_switches = withStatutorySwitch(cur.esic_switches, statutoryFrom, w.statutory.esic);
+        } else {
+          if ('pf' in w.statutory) w.profile.pf_enabled = w.statutory.pf;
+          if ('esic' in w.statutory) w.profile.esic_enabled = w.statutory.esic;
+        }
+      }
       if (Object.keys(w.profile).length) {
         const { error } = await updateEmployee(r.emp.id, w.profile);
         if (error) errs.push(`details: ${error.message}`);
       }
       if (Object.keys(w.details).length) {
         const { updated, error } = await updateProfileDetailsAsHr(r.emp.id, w.details);
-        if (error || !updated) errs.push(`personal details: ${error?.message || 'no My Profile record yet'}`);
+        if (error || !updated) errs.push(`personal details: ${error?.message || 'not saved'}`);
       }
       if (Object.keys(w.settings).length) {
         const { error } = await savePayrollSettings(tenant.id, r.emp.id, w.settings);
-        if (error) errs.push(`retention / probation: ${error.message}`);
+        if (error) errs.push(`retention / probation / PF / ESIC: ${error.message}`);
       }
       if (Object.keys(w.salary).length) {
         const { error } = await setEmployeeSalary({
@@ -226,8 +266,8 @@ export default function MasterReportImport({ show: open, onClose, tenant, employ
               <div style={{ marginTop: 8 }}>
                 Imported: father's name, gender, date of birth, marital status, blood group, nationality, personal email, alternate
                 phone, department, designation, division, join date, PAN, Aadhaar, passport, OT applicable, comp off eligible,
-                probation months{payroll ? ', bank name / account / IFSC, monthly gross, CTC, actual gross, UAN, ESIC no., retention (None / 5% / 10%) and probation end date' : ''}.
-                {!payroll && ' Salary, bank and retention columns need the HR (payroll) login.'}
+                probation months, IFSC{payroll ? ', bank name / account, monthly gross, CTC, actual gross, UAN, ESIC no., PF Enabled / ESIC Enabled (Yes / No — payroll follows it from the month you pick and every month after), retention (None / 5% / 10%) and probation end date' : ''}.
+                {!payroll && ' Salary, bank name / account and retention columns need the HR (payroll) login.'}
               </div>
               <div style={{ marginTop: 6, ...small }}>
                 Not imported: report figures (days, totals, balances) and fields with their own screen — login email / phone,
@@ -258,13 +298,20 @@ export default function MasterReportImport({ show: open, onClose, tenant, employ
                 </div>
               )}
 
-              {(hasRisky || hasSalary) && (
+              {(hasRisky || hasSalary || hasStatutory) && (
                 <div style={{ display: 'flex', gap: 24, flexWrap: 'wrap', padding: '10px 12px', border: '1px solid var(--border)', borderRadius: 8, marginBottom: 12, fontSize: 13 }}>
                   {hasSalary && (
                     <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                       Salary changes apply from
-                      <input type="date" className="form-input" style={{ maxWidth: 160 }} value={salaryFrom} onChange={(e) => setSalaryFrom(e.target.value)} />
+                      <input type="date" className="form-input" style={{ maxWidth: 160 }} min={`${todayIst().slice(0, 7)}-01`} value={salaryFrom} onChange={(e) => setSalaryFrom(e.target.value)} />
                       <span style={small}>payroll of that month onward uses the new salary</span>
+                    </label>
+                  )}
+                  {hasStatutory && (
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      PF / ESIC changes apply from
+                      <input type="month" className="form-input" style={{ maxWidth: 170 }} min={todayIst().slice(0, 7)} value={statutoryFrom} onChange={(e) => setStatutoryFrom(e.target.value)} />
+                      <span style={small}>payroll of that month and every month after uses the sheet&apos;s Yes / No</span>
                     </label>
                   )}
                   {hasRisky && (

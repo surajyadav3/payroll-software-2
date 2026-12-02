@@ -12,8 +12,10 @@ import {
   regularizeAttendance, updateRegularizeRequestTimes,
 } from '@/services/attendanceService';
 import { listActiveEmployees } from '@/services/employeeService';
-import { fmt, getInitials, getAvatarColor, todayStr, fullName, scopedToOutlet, matchesSearch } from '@/lib/helpers';
+import { fmt, getInitials, getAvatarColor, todayStr, fullName, scopedToOutlet, matchesSearch, isRaniwalaTenant, isViewOnlyReviewer } from '@/lib/helpers';
 import { exportRequestSheet, fmtExportDateTime, approverRoleLabel } from '@/lib/requestExport';
+import RegularizeHoursSummary from '@/components/RegularizeHoursSummary';
+import { fetchPilotProfileIds, fetchShiftsForRequests, requestMinutes, fmtMins, checkRegularizeTimes, splitRegularizeReason } from '@/lib/regularizeHours';
 
 export default function RegularizeAttendancePage() {
   const { profile, tenant } = useAuth();
@@ -33,12 +35,15 @@ export default function RegularizeAttendancePage() {
   const [bulkForm,   setBulkForm]   = useState({
     fromDate: todayStr(), toDate: todayStr(),
     status: 'Present', clockInTime: '', clockOutTime: '', reason: '',
+    statusOnly: false,
   });
 
-  // Pre-fill shift times when bulk modal opens
+  // Pre-fill shift times when bulk modal opens. Raniwala HR opens on
+  // "Status only" (mark Present etc. with no In / Out time).
   const openBulk = () => {
     setBulkForm(f => ({
       ...f,
+      statusOnly:   isRaniwalaTenant(tenant),
       clockInTime:  tenant?.shift_start || f.clockInTime,
       clockOutTime: tenant?.shift_end   || f.clockOutTime,
     }));
@@ -47,6 +52,28 @@ export default function RegularizeAttendancePage() {
   const [submitting, setSubmitting] = useState(false);
 
   const isManager = profile?.role === 'manager';
+  // Management sees every request but never decides one (HR does).
+  const viewOnly = isViewOnlyReviewer(profile);
+
+  // Shift-hours rule: every Raniwala request (and the pilot test account
+  // elsewhere) shows its total against that employee's shift on that date.
+  const raniwala = isRaniwalaTenant(tenant);
+  const [pilotIds, setPilotIds] = useState([]);
+  const [reqShifts, setReqShifts] = useState({}); // request id -> shift
+  useEffect(() => {
+    if (raniwala) return;
+    let cancelled = false;
+    fetchPilotProfileIds(tenant).then((ids) => { if (!cancelled) setPilotIds(ids); });
+    return () => { cancelled = true; };
+  }, [tenant, raniwala]);
+  useEffect(() => {
+    if (!raniwala && !pilotIds.length) return;
+    let cancelled = false;
+    fetchShiftsForRequests(requests, tenant, raniwala ? null : pilotIds)
+      .then((m) => { if (!cancelled) setReqShifts(m); });
+    return () => { cancelled = true; };
+  }, [requests, tenant, raniwala, pilotIds]);
+  const isPilotReq = (req) => !!req && (raniwala || pilotIds.includes(req.profile_id));
 
   const fetchRequests = useCallback(async () => {
     if (!tenant || outletProfileIds === undefined) return;
@@ -138,9 +165,10 @@ export default function RegularizeAttendancePage() {
       const result = await regularizeAttendance(tenant.id, {
         fromDate: bulkForm.fromDate, toDate: bulkForm.toDate,
         employeeIds: selectedEmps, status: bulkForm.status,
-        clockInTime: bulkForm.clockInTime || null,
-        clockOutTime: bulkForm.clockOutTime || null,
+        clockInTime: bulkForm.statusOnly ? null : (bulkForm.clockInTime || null),
+        clockOutTime: bulkForm.statusOnly ? null : (bulkForm.clockOutTime || null),
         reason: bulkForm.reason, changedBy: profile.id,
+        statusOnly: bulkForm.statusOnly,
       });
       showToast(`Regularized ${result.recordsUpdated} record(s)`, 'success');
       setShowBulk(false);
@@ -162,7 +190,7 @@ export default function RegularizeAttendancePage() {
     rows: filtered,
     loading,
     // Same gate as the per-row buttons below.
-    canAct: (req) => req.status === 'Pending' && (!isManager || req.required_approver_role === 'manager'),
+    canAct: (req) => !viewOnly && req.status === 'Pending' && (!isManager || req.required_approver_role === 'manager'),
     onDone: fetchRequests,
     decide: (req, approve) => (approve
       ? approveRegularizeRequest(req, profile.id, profile.role)
@@ -348,11 +376,40 @@ export default function RegularizeAttendancePage() {
                             Clock Out before Clock In - check AM / PM
                           </div>
                         )}
+                        {isPilotReq(req) && (() => {
+                          const shift = reqShifts[req.id];
+                          const mins = requestMinutes(req, shift);
+                          if (mins == null || mins <= 0) return null;
+                          const over = shift && mins > shift.minutes;
+                          return (
+                            <div style={{ fontSize: 11, marginTop: 3, fontWeight: 600, color: over ? 'var(--danger)' : 'var(--text-secondary)' }}>
+                              <i className={`fas ${over ? 'fa-exclamation-triangle' : 'fa-clock'}`} style={{ marginRight: 4 }} />
+                              Total {fmtMins(mins)}
+                              {shift && <span style={{ fontWeight: 400, color: 'var(--text-muted)' }}> · shift {fmtMins(shift.minutes)}</span>}
+                              {over && <div>More than the shift - check the times before approving</div>}
+                            </div>
+                          );
+                        })()}
+                        {(() => {
+                          const { picked } = splitRegularizeReason(req.reason);
+                          if (!picked) return null;
+                          return (
+                            <div
+                              style={{ fontSize: 11, marginTop: 3, color: 'var(--warning)' }}
+                              title={`The employee picked ${picked.in} → ${picked.out} (${picked.total}); only the shift hours were requested.`}
+                            >
+                              <i className="fas fa-cut" style={{ marginRight: 4 }} />
+                              Picked {picked.in} → {picked.out} ({picked.total}), capped to shift
+                            </div>
+                          );
+                        })()}
                       </td>
 
-                      {/* Reason */}
-                      <td style={{ maxWidth: 200, fontSize: 12, color: 'var(--text-secondary)' }} title={req.reason}>
-                        {req.reason}
+                      {/* Reason (the capped note is shown under the times) */}
+                      <td style={{ minWidth: 160, maxWidth: 260, fontSize: 12, color: 'var(--text-secondary)', whiteSpace: 'normal' }} title={splitRegularizeReason(req.reason).text}>
+                        <div style={{ display: '-webkit-box', WebkitLineClamp: 3, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>
+                          {splitRegularizeReason(req.reason).text || '—'}
+                        </div>
                       </td>
 
                       {/* Status */}
@@ -386,9 +443,9 @@ export default function RegularizeAttendancePage() {
                       </td>
 
                       {/* Actions */}
-                      <td>
-                        {req.status === 'Pending' && (!isManager || req.required_approver_role === 'manager') && (
-                          <div style={{ display: 'flex', gap: 4 }}>
+                      <td style={{ whiteSpace: 'nowrap' }}>
+                        {!viewOnly && req.status === 'Pending' && (!isManager || req.required_approver_role === 'manager') && (
+                          <div style={{ display: 'flex', gap: 4, flexWrap: 'nowrap' }}>
                             <button
                               className="btn btn-sm btn-success"
                               title="Approve"
@@ -419,7 +476,7 @@ export default function RegularizeAttendancePage() {
                             )}
                           </div>
                         )}
-                        {req.status === 'Pending' && isManager && req.required_approver_role !== 'manager' && (
+                        {req.status === 'Pending' && (viewOnly || (isManager && req.required_approver_role !== 'manager')) && (
                           <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                             Awaiting {req.required_approver_role === 'admin' ? 'HR' : req.required_approver_role}
                           </span>
@@ -461,9 +518,20 @@ export default function RegularizeAttendancePage() {
                 <div style={{ color: 'var(--text-muted)', marginTop: 4 }}>
                   Requested {fmtTime12(editReq.clock_in_time)} → {fmtTime12(editReq.clock_out_time)}
                 </div>
-                {editReq.reason && (
-                  <div style={{ color: 'var(--text-secondary)', marginTop: 4 }}>Reason: {editReq.reason}</div>
-                )}
+                {editReq.reason && (() => {
+                  const { text, picked } = splitRegularizeReason(editReq.reason);
+                  return (
+                    <>
+                      {text && <div style={{ color: 'var(--text-secondary)', marginTop: 4 }}>Reason: {text}</div>}
+                      {picked && (
+                        <div style={{ color: 'var(--warning)', marginTop: 4, fontSize: 12 }}>
+                          <i className="fas fa-cut" style={{ marginRight: 4 }} />
+                          Employee picked {picked.in} → {picked.out} ({picked.total}), capped to shift
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
               </div>
               <div className="form-row">
                 <div className="form-group">
@@ -477,6 +545,12 @@ export default function RegularizeAttendancePage() {
                     onChange={e => setEditForm({ ...editForm, clockOutTime: e.target.value })} />
                 </div>
               </div>
+              {isPilotReq(editReq) && (
+                <RegularizeHoursSummary
+                  check={checkRegularizeTimes(editForm.clockInTime, editForm.clockOutTime, reqShifts[editReq.id], 'in')}
+                  shift={reqShifts[editReq.id]}
+                />
+              )}
               <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
                 Saving only changes the times. Approve the request afterwards to apply them to the day.
               </div>
@@ -517,6 +591,29 @@ export default function RegularizeAttendancePage() {
               </div>
             </div>
 
+            {raniwala && (
+              <div className="form-group">
+                <label className="form-label">Mark By</label>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  {[
+                    { v: true,  label: 'Status only', icon: 'fa-user-check' },
+                    { v: false, label: 'With In / Out time', icon: 'fa-clock' },
+                  ].map(o => (
+                    <button key={o.label} type="button"
+                      className={`btn btn-sm ${bulkForm.statusOnly === o.v ? 'btn-primary' : 'btn-outline'}`}
+                      onClick={() => setBulkForm({ ...bulkForm, statusOnly: o.v })}>
+                      <i className={`fas ${o.icon}`} /> {o.label}
+                    </button>
+                  ))}
+                </div>
+                {bulkForm.statusOnly && (
+                  <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 6 }}>
+                    Only the status is set. Any punches already on those days are kept as they are.
+                  </div>
+                )}
+              </div>
+            )}
+
             <div className="form-group">
               <label className="form-label">Status *</label>
               <select className="form-select" value={bulkForm.status}
@@ -525,6 +622,7 @@ export default function RegularizeAttendancePage() {
               </select>
             </div>
 
+            {!bulkForm.statusOnly && (
             <div className="form-row">
               <div className="form-group">
                 <label className="form-label">Clock In</label>
@@ -537,6 +635,7 @@ export default function RegularizeAttendancePage() {
                   onChange={e => setBulkForm({ ...bulkForm, clockOutTime: e.target.value })} />
               </div>
             </div>
+            )}
 
             <div className="form-group">
               <label className="form-label">Reason *</label>

@@ -51,8 +51,9 @@ export default function OrgHierarchyPage() {
   const activeTenantName = isSuperadmin
     ? tenants.find((t) => t.id === selectedTenantId)?.company_name
     : tenant?.company_name;
-  // Raniwala's chart is headed by Abhiyant Sir → Abhishek Sir (neither is a
-  // user in the system), with the heads who report to them underneath.
+  // Raniwala's chart is headed by Abhiyant Sir and Abhishek Sir side by side
+  // (both top management; neither is a user in the system), with the heads
+  // who report to them underneath.
   const topManagement = isRaniwalaTenant({ company_name: activeTenantName });
 
   const loadTree = useCallback(async () => {

@@ -11,7 +11,7 @@ import {
   uploadReceipt, getReceiptUrl, RECEIPT_MAX_BYTES, EXPENSE_CATEGORIES,
 } from '@/services/expenseService';
 import { listAdvances } from '@/services/advanceService';
-import { fmt, fullName } from '@/lib/helpers';
+import { fmt, fullName, isViewOnlyReviewer } from '@/lib/helpers';
 import { exportRequestSheet, fmtExportDateTime } from '@/lib/requestExport';
 
 const STATUS_BADGE = { Pending: 'badge-warning', Approved: 'badge-success', Rejected: 'badge-danger', Paid: 'badge-secondary' };
@@ -21,6 +21,9 @@ function blankItem() { return { category: 'Travel', amount: '', description: '',
 export default function ExpenseClaimsPage() {
   const { profile, tenant } = useAuth();
   const canManage = profile?.role === 'admin' || profile?.role === 'manager' || profile?.role === 'superadmin';
+  // Management sees every claim in the company but cannot decide or file one.
+  const viewOnly = isViewOnlyReviewer(profile);
+  const seesAll = canManage || viewOnly;
   const [rows, setRows]         = useState([]);
   const [advances, setAdvances] = useState([]);
   const [loading, setLoading]   = useState(true);
@@ -32,16 +35,16 @@ export default function ExpenseClaimsPage() {
     if (!profile || !tenant) return;
     setLoading(true);
     try {
-      const { data } = canManage ? await listTenantExpenseClaims(tenant.id) : await listMyExpenseClaims(profile.id);
+      const { data } = seesAll ? await listTenantExpenseClaims(tenant.id) : await listMyExpenseClaims(profile.id);
       setRows(data);
-      if (!canManage) {
+      if (!seesAll) {
         const { data: myAdv } = await listAdvances(tenant.id);
         setAdvances((myAdv || []).filter((a) => a.profile_id === profile.id && a.status === 'Active'));
       }
     } finally {
       setLoading(false);
     }
-  }, [profile, tenant, canManage]);
+  }, [profile, tenant, seesAll]);
 
   useEffect(() => { fetchData(); }, [fetchData]);
 
@@ -100,7 +103,7 @@ export default function ExpenseClaimsPage() {
 
   const exportList = () => {
     exportRequestSheet(rows.map((r) => ({
-      ...(canManage ? {
+      ...(seesAll ? {
         'Emp Code': r.profile?.employee_id || '',
         Employee: fullName(r.profile),
         Department: r.profile?.department || '',
@@ -112,7 +115,7 @@ export default function ExpenseClaimsPage() {
     })), {
       sheet: 'Expense Claims',
       file: 'expense claims',
-      widths: [...(canManage ? [10, 24, 18] : []), 50, 12, 10, 22],
+      widths: [...(seesAll ? [10, 24, 18] : []), 50, 12, 10, 22],
     });
   };
 
@@ -130,7 +133,7 @@ export default function ExpenseClaimsPage() {
             <button className="btn btn-outline" onClick={exportList} disabled={loading || rows.length === 0}>
               <i className="fas fa-file-excel" style={{ marginRight: 6 }} />Export
             </button>
-            <button className="btn btn-primary" onClick={() => setShowModal(true)}><i className="fas fa-plus" /> New Claim</button>
+            {!viewOnly && <button className="btn btn-primary" onClick={() => setShowModal(true)}><i className="fas fa-plus" /> New Claim</button>}
           </div>
         </div>
 
@@ -141,14 +144,14 @@ export default function ExpenseClaimsPage() {
             <BulkApproveBar bulk={bulk} />
             <div className="table-wrap">
               <table>
-                <thead><tr><BulkHeadCell bulk={bulk} />{canManage && <th>Employee</th>}<th>Items</th><th>Total</th><th>Status</th>{canManage && <th>Actions</th>}{!canManage && <th>Actions</th>}</tr></thead>
+                <thead><tr><BulkHeadCell bulk={bulk} />{seesAll && <th>Employee</th>}<th>Items</th><th>Total</th><th>Status</th>{canManage && <th>Actions</th>}{!seesAll && <th>Actions</th>}</tr></thead>
                 <tbody>
                   {rows.length === 0 ? (
-                    <tr><td colSpan={canManage ? 5 : 4} style={{ textAlign: 'center', color: 'var(--text-muted)', padding: 40 }}>No expense claims yet</td></tr>
+                    <tr><td colSpan={seesAll ? 5 : 4} style={{ textAlign: 'center', color: 'var(--text-muted)', padding: 40 }}>No expense claims yet</td></tr>
                   ) : rows.map((r) => (
                     <tr key={r.id}>
                       <BulkRowCell bulk={bulk} row={r} />
-                      {canManage && <td>{fullName(r.profile)}</td>}
+                      {seesAll && <td>{fullName(r.profile)}{viewOnly && r.profile?.department && <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>{r.profile.department}</div>}</td>}
                       <td style={{ fontSize: 12 }}>
                         {(r.items || []).map((i) => (
                           <div key={i.id} style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
@@ -164,7 +167,7 @@ export default function ExpenseClaimsPage() {
                           <button className="btn btn-outline btn-sm" disabled={bulk.busy} onClick={() => handleApprove(r.id)}>Approve</button>{' '}
                           <button className="btn btn-outline btn-sm" style={{ color: 'var(--danger)' }} disabled={bulk.busy} onClick={() => handleReject(r.id)}>Reject</button>
                         </>}
-                        {!canManage && r.status === 'Pending' && (
+                        {!seesAll && r.status === 'Pending' && (
                           <button className="btn btn-outline btn-sm" style={{ color: 'var(--danger)' }} onClick={async () => { await deleteExpenseClaim(r.id); fetchData(); }}>Withdraw</button>
                         )}
                       </td>

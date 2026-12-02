@@ -220,12 +220,12 @@ export async function bulkAdjustLeave(profileIds, leaveTypeId, days, note = '', 
 
 /**
  * Raniwala: how much of an Earned Leave request the balance covers, the same
- * figures the DB stamps on the request when it is submitted (20261011_2).
+ * figures the DB stamps on the request when it is submitted (20261115_5).
  * data = { balance, held, available, requested, paid_days, unpaid_days }.
  */
-export async function previewEarnedLeaveSplit(profileId, startDate, endDate) {
+export async function previewEarnedLeaveSplit(profileId, startDate, endDate, halfDay = null) {
   const { data, error } = await supabase.rpc('raniwala_earned_leave_split', {
-    p_profile_id: profileId, p_start: startDate, p_end: endDate,
+    p_profile_id: profileId, p_start: startDate, p_end: endDate, p_half_day: halfDay || null,
   });
   return { data, error };
 }

@@ -4,6 +4,7 @@ import { showToast } from '@/components/Toast';
 import { useAuth } from '@/context/AuthContext';
 import { fetchTeamMonth, findAncestorWithRole } from '@/services/teamService';
 import { requestHalfDayLabel } from '@/lib/halfDayLeave';
+import { leaveTypeOn } from '@/lib/paidDays';
 import {
   fullName, getInitials, getAvatarColor, dateStr, monthLabel, getTenantWeeklyOffDays, holidayForEmployee,
 } from '@/lib/helpers';
@@ -105,11 +106,11 @@ export default function MyTeamPage() {
   const load = useCallback(async () => {
     if (!tenant?.id || !profile?.id) return;
     setLoading(true);
-    const res = await fetchTeamMonth(tenant.id, profile.id, ym.y, ym.m);
+    const res = await fetchTeamMonth(tenant.id, profile.id, ym.y, ym.m, { wholeCompany: profile.role === 'management' });
     if (res.error) showToast('Some team data failed to load: ' + res.error.message, 'error');
     setData(res);
     setLoading(false);
-  }, [tenant?.id, profile?.id, ym.y, ym.m]);
+  }, [tenant?.id, profile?.id, profile?.role, ym.y, ym.m]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -202,7 +203,7 @@ export default function MyTeamPage() {
       const leave = leaves.find((l) => l.profile_id === m.id && inRange(ds, l.start_date, l.end_date));
       if (leave) {
         const half = requestHalfDayLabel(leave);
-        return { kind: leave.status === 'Approved' ? 'leave' : 'leave-pending', title: `${leave.leave_type}${half ? ` — ${half}` : ''} (${leave.status})` };
+        return { kind: leave.status === 'Approved' ? 'leave' : 'leave-pending', title: `${leaveTypeOn(leave, ds)}${half ? ` — ${half}` : ''} (${leave.status})` };
       }
       if (wfh.some((w) => w.profile_id === m.id && inRange(ds, w.from_date, w.to_date))) return { kind: 'wfh', title: 'Work from home' };
       if (getTenantWeeklyOffDays(tenant, outletById.get(m.outlet_id), detailById.get(m.id)).includes(d.getDay())) return { kind: 'off', title: 'Weekly off' };
@@ -238,10 +239,13 @@ export default function MyTeamPage() {
     return out;
   }, [team, monthDays, dayKind]);
 
-  const isHod = profile?.role === 'hod' || profile?.role === 'management';
+  const isManagement = profile?.role === 'management';
+  const isHod = profile?.role === 'hod' || isManagement;
   const hod = data && !isHod ? findAncestorWithRole(data.directory, profile?.id, 'hod') : null;
   const myManager = data ? byId.get(profile?.manager_id) : null;
-  const breadcrumb = isHod
+  const breadcrumb = isManagement
+    ? 'Every active employee — department-wise attendance, leave and WFH for the month'
+    : isHod
     ? 'Your department — managers under you and their teams'
     : [
       `HOD: ${hod ? fullName(hod) : 'Not assigned'}`,
@@ -257,7 +261,7 @@ export default function MyTeamPage() {
 
   return (
     <>
-      <Header title="My Team" breadcrumb={breadcrumb} />
+      <Header title={isManagement ? 'All Employees' : 'My Team'} breadcrumb={breadcrumb} />
       <div className="page-content">
         {loading && !data ? (
           <div style={{ padding: 40, textAlign: 'center', color: 'var(--text-muted)' }}><div className="spinner" style={{ margin: '0 auto 16px' }} />Loading your team…</div>

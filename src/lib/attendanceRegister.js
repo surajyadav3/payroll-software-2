@@ -2,7 +2,7 @@
 // Absentees). Pure — no Supabase, no React — so the rules are unit
 // tested (tests/unit/attendance-register.test.mjs).
 import { dateStr, getTenantWeeklyOffDays, comparePunches } from './helpers.js';
-import { RANIWALA_SHEET_SETTLED_MONTHS } from './paidDays.js';
+import { RANIWALA_SHEET_SETTLED_MONTHS, halfLeaveMarkedPresent, leaveDayLabel, NAMED_LEAVES, UNPAID_LEAVE_LABEL } from './paidDays.js';
 
 // Absent/Leave days are worked out per calendar day, so a mistyped year in
 // the From box (e.g. 0026) can't be allowed to loop over centuries.
@@ -58,15 +58,21 @@ export function raniwalaDayStatus(rec) {
  * approved leave ('Leave') or simply didn't come ('Absent'). Days before
  * joining, holidays of the employee's outlet and their weekly off are neither
  * — same precedence as My Team's calendar (holiday, then leave, then weekly off).
+ * A working day on approved half-day leave with no row, or scored Absent, is
+ * 'Half Day' (the other half marked present, paidDays' HALF_LEAVE_PRESENT_FROM).
  *
  * `leaves` are the tenant's leave requests of any status; only an Approved
- * one makes a day 'Leave'.
+ * one makes a day 'Leave'. A 'Leave' day also gets `leaveLabel` (paidDays
+ * leaveDayLabel): 'Unpaid Leave' (an unpaid type, or Earned Leave past its
+ * balance), 'Own Marriage Leave' / 'Misfortune Leave', else null. An 'Absent'
+ * row with no punch under an approved full-day leave is that leave, too.
+ * `unpaidLeaveTypes`: the leave type names with is_paid = false.
  *
  * `attByProfile` is `{ [profileId]: { [date]: attendanceRow } }`.
  */
 export function buildDayRows({
   raniwala, tenant, outlets = [], employees, attByProfile,
-  fromDate, toDate, today, leaves = [], holidays = [],
+  fromDate, toDate, today, leaves = [], holidays = [], unpaidLeaveTypes = [UNPAID_LEAVE_LABEL],
 }) {
   const days = [];
   const approvedByProfile = {};
@@ -98,20 +104,33 @@ export function buildDayRows({
     const covering = (list, date) => (list || []).find((lr) => date >= lr.start_date && date <= lr.end_date) || null;
     const approvedOn = (date) => covering(approvedByProfile[emp.id], date);
     const pendingOn = (date) => covering(pendingByProfile[emp.id], date);
-    const rows = Object.keys(am).map((date) => {
-      const status = raniwalaDayStatus(am[date]);
-      const leave = status === 'Leave' ? approvedOn(date) : status === 'Absent' ? pendingOn(date) : null;
-      return { date, rec: am[date], status, leave };
-    });
     const outlet = outletById[emp.outlet_id];
     const offDays = getTenantWeeklyOffDays(tenant, outlet, emp);
+    const workingDay = (date) => !isHolidayFor(emp, outlet, holidaysByDate, date)
+      && !offDays.includes(new Date(`${date}T00:00:00`).getDay());
+    const halfPresent = (date, rec) => workingDay(date)
+      && halfLeaveMarkedPresent(approvedByProfile[emp.id], date, rec);
+    const label = (leave, date) => leaveDayLabel(leave, date, unpaidLeaveTypes);
+    const rows = Object.keys(am).map((date) => {
+      if (halfPresent(date, am[date])) return { date, rec: am[date], status: 'Half Day', leave: approvedOn(date) };
+      const status = raniwalaDayStatus(am[date]);
+      const approved = approvedOn(date);
+      // No punch, but an approved full-day leave over the date: that leave.
+      if (status === 'Absent' && approved && !approved.half_day && !(am[date].punches || []).length) {
+        return { date, rec: am[date], status: 'Leave', leave: approved, leaveLabel: label(approved, date) };
+      }
+      if (status === 'Leave') return { date, rec: am[date], status, leave: approved, leaveLabel: label(approved, date) };
+      return { date, rec: am[date], status, leave: status === 'Absent' ? pendingOn(date) : null };
+    });
     days.forEach(({ date, weekday }) => {
       if (am[date]) return;
       if (emp.join_date && date < emp.join_date) return;
       if (isHolidayFor(emp, outlet, holidaysByDate, date)) return;
       const leave = approvedOn(date);
-      if (leave) {
-        rows.push({ date, rec: null, status: 'Leave', leave });
+      if (leave && halfPresent(date, null)) {
+        rows.push({ date, rec: null, status: 'Half Day', leave });
+      } else if (leave) {
+        rows.push({ date, rec: null, status: 'Leave', leave, leaveLabel: label(leave, date) });
       } else if (!offDays.includes(weekday)) {
         rows.push({ date, rec: null, status: 'Absent', leave: pendingOn(date) });
       }
@@ -126,11 +145,24 @@ export function buildDayRows({
 export const REGISTER_CODES = {
   Present: 'P', Travel: 'P', 'Show Visit': 'P',
   Late: 'Late', 'Half Day': 'HF', 'Short Fall': 'SF', Mispunch: 'MP',
-  Leave: 'L', Absent: 'A', 'Comp Off': 'CO',
+  Leave: 'L', Absent: 'A', 'Comp Off': 'CO', 'Weekly Off': 'WO', Holiday: 'HOL',
 };
+// Leave codes: L (Earned Leave, Comp Off …) and the named ones (NAMED_LEAVES):
+// UL = Unpaid Leave, ML = Own Marriage Leave, MFL = Misfortune Leave.
+export const LEAVE_CODES = new Set(['L', ...Object.values(NAMED_LEAVES).map(([, code]) => code)]);
+
+/** The register code of a buildDayRows row. */
+export function registerCode(row) {
+  if (row.status === 'Absent' && (row.rec?.punches || []).length) return 'MP';
+  if (row.status === 'Leave' && row.leaveLabel) return NAMED_LEAVES[row.leaveLabel][1];
+  return REGISTER_CODES[row.status] || row.status || '';
+}
+
+// A day HR set as a weekly off (20261126_6) or a holiday (20261128_4).
+const isHrOffRow = (row) => row?.status === 'Weekly Off' || row?.status === 'Holiday';
 
 // Register codes that are not a day present (buildRegister's presentDays).
-const NOT_PRESENT_CODES = new Set(['L', 'A', 'CO', 'WO', 'HOL']);
+const NOT_PRESENT_CODES = new Set([...LEAVE_CODES, 'A', 'CO', 'WO', 'HOL']);
 
 const firstPunch = (punches, type, pickLast) => {
   const times = (punches || []).filter((p) => p.punch_type === type).sort(comparePunches).map((p) => p.punch_time);
@@ -155,8 +187,12 @@ const firstPunch = (punches, type, pickLast) => {
  * Absent, Comp Off, Weekly Off, Holiday and blank — so P (incl. Travel /
  * Show Visit), Late, Half Day, Short Fall and Mispunch each count as one,
  * as does a weekly off or holiday worked (stored as P).
+ *
+ * `unpaidOffDates` (`{ [profileId]: dates }`, Raniwala at download): the
+ * weekly offs / holidays Run Payroll leaves unpaid, shown as 'A' in place of
+ * the register's own sandwich check.
  */
-export function buildRegister({ entries, tenant, outlets = [], fromDate, toDate, today, holidays = [] }) {
+export function buildRegister({ entries, tenant, outlets = [], fromDate, toDate, today, holidays = [], unpaidOffDates = null }) {
   const dates = [];
   if (fromDate && toDate) {
     const d = new Date(`${fromDate}T00:00:00`);
@@ -178,18 +214,24 @@ export function buildRegister({ entries, tenant, outlets = [], fromDate, toDate,
       const joined = !emp.join_date || date >= emp.join_date;
       const holiday = isHolidayFor(emp, outlet, holidaysByDate, date);
       const weeklyOff = offDays.includes(weekday);
-      if (joined && !holiday && !weeklyOff) workingDays++;
       const row = byDate[date];
+      // A day HR set as a weekly off / holiday is not a working day either.
+      if (joined && !holiday && !weeklyOff && !isHrOffRow(row)) workingDays++;
       let code = '';
-      if (row) code = row.status === 'Absent' && (row.rec?.punches || []).length ? 'MP' : (REGISTER_CODES[row.status] || row.status || '');
+      if (row) code = registerCode(row);
       else if (joined && date <= today) code = holiday ? 'HOL' : weeklyOff ? 'WO' : '';
       return {
         date, code,
+        ...(isHrOffRow(row) ? { hrOff: true } : {}),
         in: firstPunch(row?.rec?.punches, 'in', false),
         out: firstPunch(row?.rec?.punches, 'out', true),
       };
     });
-    markSandwichAbsences(cells, tenant, today);
+    // Raniwala at download: the off days Run Payroll leaves unpaid
+    // (rangePaidSummary's sandwichDates) are A, so the cells match PAID DAYS.
+    const unpaidOff = unpaidOffDates?.[emp.id];
+    if (unpaidOff) markUnpaidOffDays(cells, unpaidOff);
+    else markSandwichAbsences(cells, tenant, today);
     cells.forEach(({ code }) => { if (code) counts[code] = (counts[code] || 0) + 1; });
     const presentDays = cells.filter(({ code }) => code && !NOT_PRESENT_CODES.has(code)).length;
     return { emp, workingDays, presentDays, counts, cells };
@@ -234,6 +276,8 @@ export function registerOutletScope({ employees, outlets = [], selectedOutletId 
 function markSandwichAbsences(cells, tenant, today) {
   if (!tenant?.sandwich_rule_enabled) return;
   const from = tenant.sandwich_rule_from || '';
+  // Dates HR took out of the rule (20261113_2, Sunday 8 Nov 2026): always paid.
+  const exempt = tenant.sandwich_exempt_dates || [];
   const off = (c) => c.code === 'WO' || c.code === 'HOL';
   const neighbour = (i, step) => {
     let j = i + step;
@@ -242,13 +286,30 @@ function markSandwichAbsences(cells, tenant, today) {
   };
   // Decide every weekly off from the codes as they were, then mark.
   const sandwiched = cells.map((c, i) => {
-    if (!off(c) || c.date < from || RANIWALA_SHEET_SETTLED_MONTHS.includes(c.date.slice(0, 7))) return false;
+    // An HR-set weekly off / holiday (hrOff) is HR's call: never sandwiched.
+    if (!off(c) || c.hrOff || c.date < from || exempt.includes(c.date) || RANIWALA_SHEET_SETTLED_MONTHS.includes(c.date.slice(0, 7))) return false;
     const before = neighbour(i, -1);
     const after = neighbour(i, 1);
-    return before?.code === 'A' && after?.code === 'A' && after.date < today;
+    // Unpaid Leave counts as an absence here (no pay either side).
+    const away = (n) => n?.code === 'A' || n?.code === 'UL';
+    return away(before) && away(after) && after.date < today;
   });
   sandwiched.forEach((yes, i) => {
     if (yes) Object.assign(cells[i], { code: 'A', sandwich: true });
+  });
+}
+
+// A weekly off / holiday Run Payroll does not pay (sandwich rule, or no
+// present day in the month — then even a sandwich-exempt date) shows as 'A',
+// also when the DB wrote it as a 'Leave' row (between two unpaid leaves, or
+// inside an Unpaid Leave). `dates` are off days only. An HR-set weekly off is
+// always paid, so never in the list.
+function markUnpaidOffDays(cells, dates) {
+  const unpaid = new Set(dates);
+  cells.forEach((c) => {
+    if ((c.code === 'WO' || c.code === 'HOL' || LEAVE_CODES.has(c.code)) && !c.hrOff && unpaid.has(c.date)) {
+      Object.assign(c, { code: 'A', sandwich: true });
+    }
   });
 }
 

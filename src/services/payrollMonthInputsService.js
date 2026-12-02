@@ -53,7 +53,8 @@ export async function savePayrollMonthInputs(tenantId, month, year, rows) {
  * through month_paid_days (20261103_1) so an employee can read their own:
  * `{ hrPaidDays, hrLateDays, slipPaidDays, slipMonthDays }` (each a number
  * or null). HR's paid days are before the late deduction days; the slip's
- * are final. The employee sees a payslip only once it is released. null
+ * are final. HR, HR Support and the employee all get the same figures
+ * (20261121_2), so every screen shows one paid-days number. null
  * when nothing could be read (no access, or the DB function is not there yet).
  */
 export async function fetchMonthPaidDays(profileId, month, year) {
@@ -71,9 +72,19 @@ export async function fetchMonthPaidDays(profileId, month, year) {
 /**
  * Paid days on the month's processed payslips (`month` 0-based), as
  * `{ [profileId]: { paidDays, monthDays } }` — only the two numbers, not the
- * whole slip. HR only (payslips RLS).
+ * whole slip. Through month_payslip_days (20261121_2) so HR Support, which
+ * can't read payslips, gets the same days as HR; the direct read (HR only,
+ * payslips RLS) is the fallback while that function is not deployed.
  */
 export async function fetchMonthPayslipDays(tenantId, month, year) {
+  const rpc = await supabase.rpc('month_payslip_days', { p_year: year, p_month: month + 1 });
+  if (!rpc.error) {
+    const out = {};
+    (rpc.data || []).forEach((s) => {
+      out[s.profile_id] = { paidDays: Number(s.work_days), monthDays: s.total_work_days ? Number(s.total_work_days) : null };
+    });
+    return { data: out, error: null };
+  }
   const { data, error } = await supabase
     .from('payslips')
     .select('profile_id, work_days, total_work_days, created_at, payrolls!inner(month, year)')

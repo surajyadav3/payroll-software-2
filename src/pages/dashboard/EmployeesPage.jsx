@@ -21,22 +21,30 @@ import {
   listProfileOutletAccess, setProfileOutletAccess,
 } from '@/services/tenantService';
 import { supabase } from '@/lib/supabase';
-import { fmt, getInitials, getAvatarColor, todayStr, fullName, resolveEmployeeCredentials, isRaniwalaTenant, isHrSupport } from '@/lib/helpers';
+import { fmt, getInitials, getAvatarColor, todayStr, fullName, resolveEmployeeCredentials, isRaniwalaTenant, isHrSupport, parseWeeklyHoliday, formatWeeklyHoliday, WEEKDAY_LABELS, weeklyOffLabel } from '@/lib/helpers';
 import { parseImportFile, runBulkImport, downloadSampleCSV, resolveLoginEmail, isValidEmail } from '@/lib/employeeImport';
 import { startProcess as startOnboardingProcess } from '@/services/onboardingService';
 import { advanceReferralStage } from '@/services/hiringService';
+import { markInviteJoined, listInvitesForEmployee, getOrCreateDocumentLink } from '@/services/joiningService';
+import JoiningLinkReadyModal from '@/components/JoiningLinkReadyModal';
+import { useFeatures } from '@/context/FeatureContext';
 import { lookupEsslCode, refreshEsslFromMachine, splitMachineName } from '@/services/esslService';
 import { withSalaries, setEmployeeSalary, fetchEmployeeSalaryRevisions } from '@/services/employeeSalaryService';
 import SalaryMonthwise, { IncrementTable } from '@/components/payroll/SalaryMonthwise';
-import { savePayrollSettings } from '@/services/payrollSettingsService';
-import { probationEndDate, fmtYmd, addMonths, retentionStatusToday, RANIWALA_RULES } from '@/lib/raniwalaPayroll';
-import { listLeaveTypes, allocateLeave } from '@/services/leaveLedgerService';
+import { fetchRetentionSettings, saveEmployeeRetention } from '@/services/payrollSettingsService';
+import { probationEndDate, fmtYmd, addMonths, retentionStatusToday, RANIWALA_RULES, raniwalaCtcIsGross, raniwalaPfMandatory, raniwalaStructure } from '@/lib/raniwalaPayroll';
+import { listLeaveTypes, bulkAdjustLeave } from '@/services/leaveLedgerService';
 import { listL1Assignments, setEmployeeL1 } from '@/services/l1Service';
 import SalaryHistoryModal from '@/components/payroll/SalaryHistoryModal';
+import RaniwalaSalaryChangeModal from '@/components/payroll/RaniwalaSalaryChangeModal';
 
 // Salary-private tenant (Raniwala): HR types both the gross and the CTC; the
 // CTC is never worked out from the gross. A box left as it was opened is sent
 // as null (keep what is stored); only a box the user emptied clears it.
+// 'YYYY-MM-01' of the current month, India time: the earliest a salary change
+// can apply from (Raniwala, 30 Nov 2026 — earlier months are never changed).
+const thisMonthStartIst = () => `${new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' }).slice(0, 7)}-01`;
+
 const salaryField = (value, original) => {
   if (value !== '' && value != null) return parseFloat(value) || 0;
   return original !== '' && original != null ? 0 : null;
@@ -739,11 +747,24 @@ function TempPasswordModal({ show, onClose, empName, username, password, passwor
   );
 }
 
+// Raniwala joining-month Earned Leave, the DB's joining_month_leave_credit:
+// joined on the 1st–10th 1.5 days, 11th–18th 1, 19th–26th 0.5, later 0.
+// '' when there is no join date yet.
+function joiningMonthEarnedLeave(joinDate) {
+  const day = Number(String(joinDate || '').slice(8, 10));
+  if (!day) return '';
+  return day <= 10 ? 1.5 : day <= 18 ? 1 : day <= 26 ? 0.5 : 0;
+}
+
+// Earned Leave ledger rows that give days (HR's opening, an HR +, the
+// automatic credits): once any exists the opening balance has been given.
+const givesEarnedLeave = (r) => ['Allocation', 'Accrual', 'Carry Forward'].includes(r.entry_type) && Number(r.days) > 0;
+
 const EMPTY_FORM = {
   first_name: '', middle_name: '', last_name: '', email: '', phone: '',
   department: '', designation: '', division: '', divisionNew: '', join_date: '', date_of_birth: '', ctc: '',
   salary_ctc: '', actual_gross: '',
-  bank_acc: '', pan: '', aadhar: '', role: 'employee',
+  bank_acc: '', ifsc_code: '', pan: '', aadhar: '', role: 'employee',
   weekly_holiday: 'Sunday', shift_id: '', leave_allocation: 0, opening_earned_leave: '',
   country: 'India', passport_number: '', work_permit_number: '', work_permit_expiry: '',
   compliance_enabled: false,
@@ -877,6 +898,8 @@ export default function EmployeesPage() {
   // tenants.salary_private, migration 20261014_4.
   const salaryPrivate = !!tenant?.salary_private;
   const [salaryEmp, setSalaryEmp] = useState(null);
+  // Raniwala: change salary + PF / ESIC from a month on (RaniwalaSalaryChangeModal).
+  const [salaryChangeEmp, setSalaryChangeEmp] = useState(null);
 
   // Outlet scoping — follows whatever outlet HR currently has selected app-wide;
   // selectOutlet lets HR switch it right here instead of going to the Outlets page.
@@ -930,11 +953,18 @@ export default function EmployeesPage() {
   const [form, setForm] = useState(EMPTY_FORM);
   const [tempCreds, setTempCreds] = useState(null);
   const [prefillReferralId, setPrefillReferralId] = useState(null); // set when opened via "Convert to Employee" from the recruitment pipeline
+  // Set when opened via "Finalise & Create Employee" on Joining Forms: the
+  // joining record to link, plus the bank name (not on this form).
+  const [prefillJoining, setPrefillJoining] = useState(null);
   const [resettingId, setResettingId] = useState(null);
   const [extraOutletIds, setExtraOutletIds] = useState([]); // multi-outlet clock-in access, existing employees only
   // The edited employee's saved payroll settings row (retention + HR's
   // probation date), so a save only writes retention when HR changed it.
   const [payrollSettings, setPayrollSettings] = useState(null);
+  // Raniwala Edit Employee: the employee's Earned Leave today, read live from
+  // the leave ledger (the number Leave Balances, the Master Report and the app
+  // show). { loading, balance, given } — given: an opening / credit exists.
+  const [editEarned, setEditEarned] = useState(null);
 
   // ---- punch-machine lookup (ESSL mirror) ----
   // Raniwala's EMP code IS the ESSL code, so for them the lookup falls back to
@@ -943,9 +973,11 @@ export default function EmployeesPage() {
   // Punch-machine data is HR-only (RLS + essl-code-lookup enforce it too);
   // managers using this page never get the lookup.
   const isHr = profile?.role === 'admin' || profile?.role === 'superadmin';
-  // Retention lives in employee_payroll_settings, which RLS lets only the
-  // tenant's HR (role admin, not HR Support) read and write.
-  const canSetRetention = isRaniwala && profile?.role === 'admin' && !hrSupport;
+  // Retention lives in employee_payroll_settings. Any HR login sets it here —
+  // HR Support too, who adds Raniwala's new hires — through
+  // set_employee_retention / employee_retention_settings (20261123_1); the
+  // rest of the payroll settings stay closed to HR Support.
+  const canSetRetention = isRaniwala && profile?.role === 'admin';
   const [esslLookup, setEsslLookup] = useState(null);
   const lookupCode = useDebounce(
     isHr && !String(form.essl_mirror_code || '').trim()
@@ -1024,9 +1056,40 @@ export default function EmployeesPage() {
 
   useEffect(() => { fetchData(); }, [fetchData]);
 
+  // Edit Employee: the joining form and document links of this employee
+  // (everything stays saved there for good), one small lookup on open.
+  const { isEnabled } = useFeatures();
+  const canDocLink = isHr && isEnabled('joining_forms');
+  const [editJoining, setEditJoining] = useState([]);
+  useEffect(() => {
+    setEditJoining([]);
+    if (!showModal || !editEmp?.id || !canDocLink) return;
+    let live = true;
+    listInvitesForEmployee(editEmp.id).then((rows) => { if (live) setEditJoining(rows); });
+    return () => { live = false; };
+  }, [showModal, editEmp?.id, canDocLink]);
+
+  // "Document link" next to an employee's name (20261115_4): a documents-only
+  // upload link tied to this employee; their open link is reused if they have one.
+  const [docLink, setDocLink] = useState(null);
+  const [docLinkBusy, setDocLinkBusy] = useState(null);
+  const makeDocLink = async (emp) => {
+    setDocLinkBusy(emp.id);
+    const { data, error, reused } = await getOrCreateDocumentLink(tenant.id, profile.id, emp.id);
+    setDocLinkBusy(null);
+    if (error) return showToast('Could not make the link: ' + error.message, 'error');
+    setDocLink({ invite: data, reused: !!reused });
+  };
+
   const openModal = (emp = null, prefill = null) => {
     setEditEmp(emp);
     setPrefillReferralId(prefill?.referral_id || null);
+    setPrefillJoining(prefill?.joining_invite_id && !emp
+      ? { id: prefill.joining_invite_id, bank_name: prefill.bank_name || '' }
+      : null);
+    // The joiner's IFSC lands in the form's IFSC field (HR can correct it).
+    const { joining_invite_id: _j, bank_name: _b, ...formPrefill } = prefill || {};
+    if (formPrefill.ifsc_code) formPrefill.ifsc_code = String(formPrefill.ifsc_code).trim().toUpperCase();
     // A new employee starts in the outlet being viewed; their code follows it.
     // Raniwala: probation is mandatory, 6 months at least, and HR must say
     // whether retention applies (no default answer).
@@ -1035,7 +1098,12 @@ export default function EmployeesPage() {
       ...(isRaniwala ? { probation_months: RANIWALA_RULES.probationMonths } : {}),
       ...(canSetRetention ? { retention_applicable: '' } : {}),
     };
-    setForm(prefill && !emp ? { ...newForm, ...prefill } : emp ? {
+    // Raniwala: the joining month's Earned Leave is filled in from the join
+    // date (HR can change it), so HR sees the joiner's balance while adding.
+    if (isRaniwala && !emp && formPrefill.join_date && formPrefill.opening_earned_leave == null) {
+      formPrefill.opening_earned_leave = String(joiningMonthEarnedLeave(formPrefill.join_date));
+    }
+    setForm(prefill && !emp ? { ...newForm, ...formPrefill } : emp ? {
       first_name: emp.first_name || '',
       middle_name: emp.middle_name || '',
       last_name: emp.last_name || '',
@@ -1051,6 +1119,7 @@ export default function EmployeesPage() {
       salary_ctc: emp.salary_ctc ?? '',
       actual_gross: emp.actual_gross ?? '',
       bank_acc: emp.bank_acc || '',
+      ifsc_code: emp.ifsc_code || '',
       pan: emp.pan || '',
       aadhar: emp.aadhar || '',
       role: emp.role || 'employee',
@@ -1079,16 +1148,34 @@ export default function EmployeesPage() {
       overtime_applicable: !!emp.overtime_applicable,
       comp_off_eligible: !!emp.comp_off_eligible,
       retention_applicable: 'no', retention_percent: 5, // loaded below
+      opening_earned_leave: String(joiningMonthEarnedLeave(emp.join_date)),
     } : newForm);
+    setEditEarned(null);
+    if (emp && isRaniwala) {
+      setEditEarned({ loading: true });
+      supabase
+        .from('leave_ledger')
+        .select('entry_type, days, leave_type:leave_types!inner(name)')
+        .eq('profile_id', emp.id)
+        .eq('leave_type.name', 'Earned Leave')
+        .then(({ data, error }) => {
+          if (error) { setEditEarned({ error: error.message }); return; }
+          const rows = data || [];
+          setEditEarned({
+            balance: rows.reduce((n, r) => n + Number(r.days || 0), 0),
+            given: rows.some(givesEarnedLeave),
+          });
+        });
+    }
     setExtraOutletIds([]);
     if (emp) listProfileOutletAccess(emp.id).then(({ data }) => setExtraOutletIds(data || []));
     setPayrollSettings(null);
     if (emp && canSetRetention) {
-      supabase.from('employee_payroll_settings')
-        .select('retention_percent, retention_set_at, probation_end_date')
-        .eq('profile_id', emp.id).maybeSingle()
-        .then(({ data }) => {
-          const settings = data || { retention_percent: 0, retention_set_at: null, probation_end_date: null };
+      fetchRetentionSettings(tenant.id, emp.id)
+        .then(({ data, error }) => {
+          // Not loaded: retention is left as it is on save (payrollSettings stays null).
+          if (error) { showToast('Could not load retention: ' + error.message, 'warning'); return; }
+          const settings = data[emp.id] || { retention_percent: 0, retention_set_at: null, probation_end_date: null };
           const pct = Number(settings.retention_percent) || 0;
           // On probation and never decided: the field starts empty so HR is asked.
           const st = retentionStatusToday({ emp, settings, today: todayStr() });
@@ -1133,7 +1220,7 @@ export default function EmployeesPage() {
   // which navigates here with router state instead of a prop, since the two
   // pages aren't otherwise connected.
   useEffect(() => {
-    const prefill = location.state?.prefillFromReferral;
+    const prefill = location.state?.prefillFromReferral || location.state?.prefillFromJoining;
     if (!prefill) return;
     openModal(null, prefill);
     navigate(location.pathname, { replace: true }); // clear router state so a refresh doesn't re-trigger
@@ -1217,6 +1304,9 @@ export default function EmployeesPage() {
     if (!form.join_date) return showToast('Joining date is mandatory', 'error');
     // TEMP: bank details optional pre-launch — restore mandatory check before go-live.
     if (form.bank_acc && !/^\d{9,18}$/.test(form.bank_acc.trim())) return showToast('Bank account number must be 9-18 digits', 'error');
+    // Checked when typed or changed, so an old odd value never blocks a save.
+    const ifscTyped = (form.ifsc_code || '').trim().toUpperCase();
+    if (ifscTyped && ifscTyped !== (editEmp?.ifsc_code || '').trim().toUpperCase() && !/^[A-Z]{4}0[A-Z0-9]{6}$/.test(form.ifsc_code.trim().toUpperCase())) return showToast('Enter a valid IFSC code (e.g. HDFC0001234)', 'error');
     if (!form.ctc || parseFloat(form.ctc) <= 0) return showToast(salaryPrivate ? 'Valid Monthly Gross Salary is required' : 'Valid Monthly CTC is required', 'error');
     // Outlet-coded company (IndWell): the employee code comes from the outlet.
     if (!editEmp && !form.outlet_id && outlets.some((o) => o.employee_code_prefix)) {
@@ -1258,9 +1348,27 @@ export default function EmployeesPage() {
     const retentionPercent = canSetRetention && form.retention_applicable === 'yes'
       ? (Number(form.retention_percent) === 10 ? 10 : 5) : 0;
     const openingEarnedLeave = parseFloat(form.opening_earned_leave) || 0;
-    if (!editEmp && isRaniwala && (openingEarnedLeave < 0 || openingEarnedLeave > 60 || (openingEarnedLeave * 2) % 1 !== 0)) {
+    // Edit: only while the opening was never given (the field is hidden after).
+    const givesOpening = isRaniwala && (!editEmp || (editEarned && !editEarned.loading && !editEarned.error && !editEarned.given));
+    if (givesOpening && (openingEarnedLeave < 0 || openingEarnedLeave > 60 || (openingEarnedLeave * 2) % 1 !== 0)) {
       return showToast('Earned Leave on joining must be 0 to 60 days, in steps of 0.5', 'error');
     }
+    // HR's opening Earned Leave, dated on the join date (today at the latest,
+    // a year back at most) so the leave statement shows it on joining. The
+    // ledger is what Leave Balances, the Master Report and the app all read.
+    const giveOpeningEarnedLeave = async (profileId, isNew) => {
+      if (!givesOpening || !profileId || openingEarnedLeave <= 0) return;
+      const { data: leaveTypes } = await listLeaveTypes(tenant.id);
+      const earned = leaveTypes.find((t) => t.name === 'Earned Leave');
+      const today = todayStr();
+      const yearBack = addMonths(today, -12);
+      const jd = form.join_date || today;
+      const date = jd > today ? today : jd < yearBack ? yearBack : jd;
+      const { error: leaveErr } = earned
+        ? await bulkAdjustLeave([profileId], earned.id, openingEarnedLeave, 'Opening balance given on joining', date)
+        : { error: { message: 'Earned Leave type not found' } };
+      if (leaveErr) showToast(`Employee ${isNew ? 'created' : 'saved'}, but the Earned Leave balance failed to save — add it from Leave Balances: ${leaveErr.message}`, 'warning');
+    };
 
     const profileData = {
       first_name: form.first_name.trim(),
@@ -1277,6 +1385,7 @@ export default function EmployeesPage() {
       date_of_birth: form.date_of_birth || null,
       ctc: parseFloat(form.ctc) || 0,
       bank_acc: form.bank_acc.trim(),
+      ifsc_code: (form.ifsc_code || '').trim().toUpperCase(),
       pan: form.pan.trim(),
       aadhar: form.aadhar.trim(),
       country: (form.country || 'India').trim(),
@@ -1288,7 +1397,8 @@ export default function EmployeesPage() {
       shift_id: form.shift_id || null,
       leave_allocation: parseInt(form.leave_allocation, 10) || 0,
       compliance_enabled: form.compliance_enabled || false,
-      pf_enabled:  form.compliance_enabled ? (form.pf_enabled || false) : false,
+      // Raniwala: a UAN means PF is on (the DB keeps it so, 20261123_1).
+      pf_enabled:  isRaniwala ? !!(form.pf_number || '').trim() : form.compliance_enabled ? (form.pf_enabled || false) : false,
       // Raniwala's PF / ESIC follow the salary rules, not these ticks, so the
       // UAN and ESIC number are kept as typed (the payslip prints them).
       pf_number:   isRaniwala || (form.compliance_enabled && form.pf_enabled) ? (form.pf_number || '').trim() : '',
@@ -1317,12 +1427,21 @@ export default function EmployeesPage() {
     if (salaryPrivate) profileData.ctc = 0;
     const saveSalary = async (profileId, isNew) => {
       if (!salaryPrivate || !profileId) return;
+      const gross = parseFloat(form.ctc) || null;
+      const ctc = salaryField(form.salary_ctc, editEmp?.salary_ctc);
+      const actualGross = salaryField(form.actual_gross, editEmp?.actual_gross);
+      // An edit applies from the 1st of the current month (India time) and on
+      // (user, 30 Nov 2026: "previous payslips and data for that employee
+      // should not be changed"); a new hire's first salary from joining.
+      const same = (a, b) => (a == null || a === '' ? null : Number(a)) === (b == null || b === '' ? null : Number(b));
+      const changed = !isNew && !(same(gross, editEmp?.ctc) && (ctc == null || same(ctc, editEmp?.salary_ctc)) && (actualGross == null || same(actualGross, editEmp?.actual_gross)));
+      if (!isNew && !changed) return;
       const { error: salErr } = await setEmployeeSalary({
         profileId,
-        gross: parseFloat(form.ctc) || null,
-        ctc: salaryField(form.salary_ctc, editEmp?.salary_ctc),
-        actualGross: salaryField(form.actual_gross, editEmp?.actual_gross),
-        effectiveFrom: isNew ? (form.join_date || null) : null,
+        gross,
+        ctc,
+        actualGross,
+        effectiveFrom: isNew ? (form.join_date || null) : thisMonthStartIst(),
         source: isNew ? 'new employee' : 'employee form',
       });
       if (salErr) showToast('Employee saved, but the salary did not save: ' + salErr.message, 'warning');
@@ -1344,7 +1463,7 @@ export default function EmployeesPage() {
         patch.probation_end_date = addMonths(form.join_date, probationMonths);
       }
       if (!Object.keys(patch).length) return;
-      const { error: retErr } = await savePayrollSettings(tenant.id, profileId, patch);
+      const { error: retErr } = await saveEmployeeRetention(profileId, patch);
       if (retErr) showToast('Employee saved, but retention / probation date did not save — set it in Run Payroll: ' + retErr.message, 'warning');
     };
 
@@ -1386,6 +1505,7 @@ export default function EmployeesPage() {
         if (accessErr) throw new Error('Employee saved, but clock-in outlet access failed: ' + accessErr.message);
         await saveSalary(editEmp.id, false);
         await saveRetention(editEmp.id, false);
+        await giveOpeningEarnedLeave(editEmp.id, false);
         showToast('Employee updated', 'success');
         setShowModal(false);
 
@@ -1419,6 +1539,7 @@ export default function EmployeesPage() {
             // dropped them (21 Oct 2026) — set here too so they always stick.
             date_of_birth: profileData.date_of_birth,
             division: profileData.division,
+            ...(profileData.ifsc_code ? { ifsc_code: profileData.ifsc_code } : {}),
             overtime_applicable: profileData.overtime_applicable,
             comp_off_eligible: profileData.comp_off_eligible,
             probation_months: profileData.probation_months,
@@ -1435,14 +1556,7 @@ export default function EmployeesPage() {
           await saveRetention(userId, true);
           // Raniwala: HR gives the opening Earned Leave; the 1.5 a month starts
           // on the 1st of next month (20261028_2).
-          if (isRaniwala && openingEarnedLeave > 0) {
-            const { data: leaveTypes } = await listLeaveTypes(tenant.id);
-            const earned = leaveTypes.find((t) => t.name === 'Earned Leave');
-            const { error: leaveErr } = earned
-              ? await allocateLeave(userId, earned.id, openingEarnedLeave, 'Opening balance given on joining')
-              : { error: { message: 'Earned Leave type not found' } };
-            if (leaveErr) showToast('Employee created, but the Earned Leave balance failed to save — add it from Leave Balances: ' + leaveErr.message, 'warning');
-          }
+          await giveOpeningEarnedLeave(userId, true);
         }
         setShowModal(false);
         setTempCreds({
@@ -1459,6 +1573,17 @@ export default function EmployeesPage() {
           if (onbErr) showToast('Employee created, but onboarding could not be auto-started: ' + onbErr.message, 'warning');
           await advanceReferralStage(prefillReferralId, 'Sent to Induction');
           setPrefillReferralId(null);
+        }
+
+        // Finalised from Joining Forms: link the joining record (status
+        // Joined) and carry over the bank name the joiner typed (the IFSC
+        // came in through the form).
+        if (prefillJoining && userId) {
+          const bankPatch = prefillJoining.bank_name ? { bank_name: prefillJoining.bank_name } : {};
+          if (Object.keys(bankPatch).length) await updateEmployee(userId, bankPatch);
+          const { error: joinErr } = await markInviteJoined(prefillJoining.id, userId);
+          if (joinErr) showToast('Employee created, but the joining form could not be marked Joined: ' + joinErr.message, 'warning');
+          setPrefillJoining(null);
         }
       }
       fetchData();
@@ -1514,7 +1639,9 @@ export default function EmployeesPage() {
     if (duplicatesInFile > 0) parts.push(`${duplicatesInFile} duplicate rows merged`);
     if (departmentsCreated?.length) parts.push(`${departmentsCreated.length} department(s) created`);
     if (departmentsMerged?.length) parts.push(`${departmentsMerged.length} department spelling(s) normalized`);
-    if (outletsCreated?.length) parts.push(`${outletsCreated.length} outlet(s) created`);
+    // Name the new outlets so a misspelt branch in the sheet (e.g. "Lama
+    // Sirsi" for the existing "LAMA Sirsi Road") is spotted right away.
+    if (outletsCreated?.length) parts.push(`${outletsCreated.length} new outlet(s) created (${outletsCreated.join(', ')}) — check Outlets if any is a misspelling`);
     if (outletsMerged?.length) parts.push(`${outletsMerged.length} outlet spelling(s) normalized`);
     const summary = parts.join(', ');
 
@@ -1758,7 +1885,17 @@ export default function EmployeesPage() {
                             {getInitials(e.first_name, e.last_name)}
                           </div>
                           <div>
-                            <div className="emp-name">{fullName(e)}</div>
+                            <div className="emp-name" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                              {fullName(e)}
+                              {canDocLink && (
+                                <button type="button" className="btn btn-outline btn-icon btn-sm" style={{ padding: '1px 6px', fontSize: 11, lineHeight: 1.4 }}
+                                  title="Document upload link: send this employee a link to upload their documents"
+                                  aria-label={`Document upload link for ${fullName(e)}`}
+                                  disabled={docLinkBusy === e.id} onClick={() => makeDocLink(e)}>
+                                  <i className={`fas ${docLinkBusy === e.id ? 'fa-spinner fa-spin' : 'fa-file-arrow-up'}`} />
+                                </button>
+                              )}
+                            </div>
                             <div className="emp-role">{e.email || ''}</div>
                             {e.employee_id && (
                               <code style={{ fontSize: 10, color: 'var(--primary)', background: 'var(--primary-light)', padding: '0 5px', borderRadius: 3, marginTop: 2, display: 'inline-block' }}>
@@ -1830,6 +1967,7 @@ export default function EmployeesPage() {
                           {!isManager && <button className="btn btn-outline btn-icon btn-sm" onClick={() => openModal(e)} title="Edit"><i className="fas fa-edit" /></button>}
                           {!isManager && !hrSupport && <button className="btn btn-outline btn-icon btn-sm" onClick={() => setPromotionEmp(e)} title="Promotion / Increment History" style={{ color: 'var(--primary)' }}><i className="fas fa-level-up-alt" /></button>}
                           {salaryPrivate && !isManager && !hrSupport && <button className="btn btn-outline btn-icon btn-sm" onClick={() => setSalaryEmp(e)} title="Salary history — gross, CTC, pay by month, arrears, advances" style={{ color: 'var(--success)' }}><i className="fas fa-indian-rupee-sign" /></button>}
+                          {isRaniwala && salaryPrivate && !isManager && !hrSupport && <button className="btn btn-outline btn-icon btn-sm" onClick={() => setSalaryChangeEmp(e)} title="Change Salary — new gross and PF / ESIC from a month on (earlier months stay as they were)" style={{ color: 'var(--warning, #d97706)' }}><i className="fas fa-money-bill-transfer" /></button>}
                           <button className="btn btn-outline btn-icon btn-sm" onClick={() => showCredentials(e)} title="Show Credentials"><i className="fas fa-key" /></button>
                           {!isManager && (
                             <button
@@ -1888,6 +2026,9 @@ export default function EmployeesPage() {
         )}
       </div>
 
+      <JoiningLinkReadyModal invite={docLink?.invite || null} reused={docLink?.reused} company={tenant?.company_name || ''}
+        onClose={() => setDocLink(null)} />
+
       <Modal show={showModal} onClose={() => setShowModal(false)} title={editEmp ? 'Edit Employee' : 'Add Employee'}
         width="600px"
         footer={<>
@@ -1898,6 +2039,19 @@ export default function EmployeesPage() {
         </>}
       >
         <div style={{ maxHeight: '70vh', overflowY: 'auto', paddingRight: 8 }}>
+          {editJoining.map((rec) => (
+            <div key={rec.id} style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 13, background: 'var(--bg)', borderRadius: 8, padding: '8px 12px', marginBottom: 8 }}>
+              <i className="fas fa-folder-open" style={{ color: 'var(--primary)' }} />
+              <span style={{ flex: 1 }}>
+                {rec.kind === 'documents'
+                  ? <>Documents link <b>{rec.temp_code}</b> · {rec.status}</>
+                  : <>Joining form <b>{rec.temp_code}</b>: details and documents given before joining</>}
+              </span>
+              <button type="button" className="btn btn-outline btn-sm" onClick={() => { setShowModal(false); navigate(`/joining-forms?id=${rec.id}`); }}>
+                Open
+              </button>
+            </div>
+          ))}
           <div className="form-row">
             <div className="form-group">
               <label className="form-label">Employee ID</label>
@@ -1926,6 +2080,21 @@ export default function EmployeesPage() {
                 {outlets.find((o) => o.id === form.outlet_id)?.employee_code_prefix && (
                   <div className="form-hint">Leave Employee ID blank to get the next {outlets.find((o) => o.id === form.outlet_id).employee_code_prefix} code</div>
                 )}
+              </div>
+            ) : editEmp && outlets.length > 0 ? (
+              // The outlet decides payroll (factory / office sheets), weekly
+              // off and more, so it changes only through Transfer — typing a
+              // new Branch Name here once left Ashok Pareek's label on Office
+              // while his outlet (and payroll) stayed Factory.
+              <div className="form-group">
+                <label className="form-label">Outlet</label>
+                <input
+                  className="form-input"
+                  value={outlets.find((o) => o.id === editEmp.outlet_id)?.name || form.outlet_location || 'No outlet'}
+                  readOnly
+                  disabled
+                />
+                <div className="form-hint">To move them to another outlet, use the Transfer button in the employee list.</div>
               </div>
             ) : (
               <div className="form-group">
@@ -2007,7 +2176,13 @@ export default function EmployeesPage() {
             </div>
           </div>
           <div className="form-row">
-            <div className="form-group"><label className="form-label">Date of Joining *</label><input className="form-input" type="date" value={form.join_date} onChange={(e) => setForm({ ...form, join_date: e.target.value })} /></div>
+            <div className="form-group"><label className="form-label">Date of Joining *</label><input className="form-input" type="date" value={form.join_date} onChange={(e) => setForm({
+              ...form, join_date: e.target.value,
+              // Raniwala: the joining month's Earned Leave follows the join date until HR types their own figure.
+              ...(isRaniwala && !form.opening_el_typed ? { opening_earned_leave: String(joiningMonthEarnedLeave(e.target.value)) } : {}),
+            })} />
+              {/* From a joining form this starts as the EXPECTED date, which can differ from the day they actually joined. */}
+              {prefillJoining && <div className="form-hint" style={{ color: 'var(--warning)' }}>Filled from the joining form's expected joining date. Change it to the actual joining date if different.</div>}</div>
             <div className="form-group"><label className="form-label">{isRaniwala ? 'Monthly Gross Salary (₹) *' : 'Monthly CTC (₹) *'}</label><input className="form-input" type="number" min="0" value={form.ctc} onChange={(e) => setForm({ ...form, ctc: e.target.value })} />{isRaniwala && <div className="form-hint">Basic, HRA, PF and ESIC are worked out from this{hrSupport ? '.' : ' — see Payroll → Salary Structure.'}</div>}</div>
           </div>
           {salaryPrivate && (
@@ -2020,6 +2195,13 @@ export default function EmployeesPage() {
                   onChange={(e) => setForm({ ...form, salary_ctc: e.target.value })}
                 />
                 <div className="form-hint">Cost to company, as HR has it. Not worked out from the gross.</div>
+                {isRaniwala && raniwalaCtcIsGross(form.salary_ctc, form.ctc) && (
+                  <div className="form-hint" style={{ fontWeight: 600 }}>
+                    CTC = Gross: no PF on top, so PF is not deducted
+                    {raniwalaPfMandatory(Number(form.ctc)) ? ` — except it is still compulsory here (Basic ₹${raniwalaStructure(Number(form.ctc)).basic.toLocaleString('en-IN')} is ₹${RANIWALA_RULES.pfBasicCeiling.toLocaleString('en-IN')} or less)` : ''}.
+                    {' '}ESIC follows the Basic (₹{RANIWALA_RULES.esicBasicLimit.toLocaleString('en-IN')} or less = on).
+                  </div>
+                )}
               </div>
               <div className="form-group">
                 <label className="form-label">Actual Gross (₹)</label>
@@ -2098,6 +2280,19 @@ export default function EmployeesPage() {
             />
             <div className="form-hint">9-18 digit account number, numbers only.</div>
           </div>
+          <div className="form-group">
+            <label className="form-label">IFSC Code</label>
+            <input
+              className="form-input"
+              value={form.ifsc_code}
+              onChange={(e) => setForm({ ...form, ifsc_code: e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 11) })}
+              maxLength={11}
+              autoComplete="off"
+              placeholder="e.g. HDFC0001234"
+              style={{ fontFamily: 'monospace' }}
+            />
+            <div className="form-hint">11 characters: 4 letters, 0, then 6 letters / digits. Shown to the employee, on the salary sheet and on payslips.</div>
+          </div>
 
           {/* Raniwala: PF and ESIC are worked out by payroll, HR only keeps the numbers. */}
           {isRaniwala && (
@@ -2106,7 +2301,7 @@ export default function EmployeesPage() {
                 <label className="form-label">UAN Number</label>
                 <input className="form-input" value={form.pf_number} placeholder="e.g. 100123456789"
                   onChange={(e) => setForm({ ...form, pf_number: e.target.value })} />
-                <div className="form-hint">Printed on the payslip in a month PF is deducted.</div>
+                <div className="form-hint">With a UAN, PF is on every month (HR can switch a single month off in Run Payroll). Printed on the payslip.</div>
               </div>
               <div className="form-group">
                 <label className="form-label">ESIC Number</label>
@@ -2209,9 +2404,43 @@ export default function EmployeesPage() {
           <div className="form-row">
             <div className="form-group">
               <label className="form-label">Weekly Holiday</label>
-              <select className="form-select" value={form.weekly_holiday} onChange={(e) => setForm({ ...form, weekly_holiday: e.target.value })}>
-                {['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday', 'Flexible'].map(d => <option key={d} value={d}>{d}</option>)}
-              </select>
+              {(() => {
+                // One or more days ('Saturday, Sunday'), or Flexible. Picking a
+                // day toggles it; the last day can't be cleared (pick Flexible).
+                const flexible = String(form.weekly_holiday || '').trim().toLowerCase() === 'flexible';
+                const picked = flexible ? [] : parseWeeklyHoliday(form.weekly_holiday);
+                const toggleDay = (d) => {
+                  const next = picked.includes(d) ? picked.filter((x) => x !== d) : [...picked, d];
+                  if (next.length) setForm({ ...form, weekly_holiday: formatWeeklyHoliday(next) });
+                };
+                const outlet = outlets.find((o) => o.id === form.outlet_id);
+                const applies = weeklyOffLabel(tenant, outlet, form);
+                const own = formatWeeklyHoliday(picked);
+                return (
+                  <>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                      {[1, 2, 3, 4, 5, 6, 0].map((d) => (
+                        <button key={d} type="button" aria-pressed={picked.includes(d)}
+                          className={`btn btn-sm ${picked.includes(d) ? 'btn-primary' : 'btn-outline'}`}
+                          onClick={() => toggleDay(d)}>
+                          {WEEKDAY_LABELS[d].slice(0, 3)}
+                        </button>
+                      ))}
+                      <button type="button" aria-pressed={flexible}
+                        className={`btn btn-sm ${flexible ? 'btn-primary' : 'btn-outline'}`}
+                        onClick={() => setForm({ ...form, weekly_holiday: flexible ? 'Sunday' : 'Flexible' })}>
+                        Flexible
+                      </button>
+                    </div>
+                    <div className="form-hint">
+                      {picked.length >= 2
+                        ? `${picked.length} days off every week: ${own}.`
+                        : 'Tap more than one day for a two-day weekly off.'}
+                      {applies && applies !== own && ` Weekly off used for attendance and payroll: ${applies} (${outlet?.name || 'company'} weekly off).`}
+                    </div>
+                  </>
+                );
+              })()}
             </div>
             <div className="form-group">
               <label className="form-label">Default Shift</label>
@@ -2304,7 +2533,15 @@ export default function EmployeesPage() {
                     onChange={(e) => setForm({ ...form, comp_off_eligible: e.target.checked })} />
                   <span>Earn comp off for working a weekly off / holiday</span>
                 </label>
-                <div className="form-hint">4h–4h59m worked earns a half-day comp off; 5h or more earns a full day.</div>
+                <div className="form-hint">
+                  {outlets.find((o) => o.id === form.outlet_id)?.comp_off_full_day_on_off_day
+                    ? 'Any hours worked on a weekly off / holiday earns a full-day comp off.'
+                    : '4h–4h59m worked earns a half-day comp off; 5h or more earns a full day.'}
+                  {outlets.find((o) => o.id === form.outlet_id)?.comp_off_extra_hours_off_from
+                    && ' Extra hours on a normal working day earn no comp off at this outlet.'}
+                  {outlets.find((o) => o.id === form.outlet_id)?.comp_off_weekday_biometric_only_from
+                    && ' Extra hours on a normal working day earn comp off only from biometric (or HR-entered) punches; a phone punch earns comp off only on a weekly off / holiday.'}
+                </div>
               </div>
             </div>
           )}
@@ -2409,15 +2646,36 @@ export default function EmployeesPage() {
               </div>
             </div>
           )}
-          {isRaniwala && !editEmp ? (
+          {isRaniwala ? (
             <div className="form-row">
-              <div className="form-group">
-                <label className="form-label">Earned Leave on Joining (days)</label>
-                <input className="form-input" type="number" min="0" max="60" step="0.5" placeholder="0"
-                  value={form.opening_earned_leave}
-                  onChange={(e) => setForm({ ...form, opening_earned_leave: e.target.value })} />
-                <div className="form-hint">The balance they start with. 1.5 days are added automatically on the 1st of every month from next month.</div>
-              </div>
+              {editEmp && (
+                <div className="form-group">
+                  <label className="form-label">Earned Leave Balance Today</label>
+                  <div className="form-input" style={{ background: 'var(--bg)', fontWeight: 600 }}>
+                    {!editEarned || editEarned.loading ? 'Loading…'
+                      : editEarned.error ? 'Could not load'
+                      : `${editEarned.balance} day${editEarned.balance === 1 ? '' : 's'}`}
+                  </div>
+                  <div className="form-hint">
+                    Live from the leave ledger — the same number Leave Balances, the Master Report and the CrewCore app show.
+                    {' '}<Link to="/leave-balances">Add or deduct days in Leave Balances</Link>.
+                  </div>
+                </div>
+              )}
+              {(!editEmp || (editEarned && !editEarned.loading && !editEarned.error && !editEarned.given)) && (
+                <div className="form-group">
+                  <label className="form-label">Earned Leave on Joining (days){editEmp ? ' — not given yet' : ''}</label>
+                  <input className="form-input" type="number" min="0" max="60" step="0.5" placeholder="0"
+                    value={form.opening_earned_leave}
+                    onChange={(e) => setForm({ ...form, opening_earned_leave: e.target.value, opening_el_typed: true })} />
+                  <div className="form-hint">
+                    {form.join_date
+                      ? <>Joining on {fmtYmd(form.join_date)}: {joiningMonthEarnedLeave(form.join_date)} day(s) for the joining month (joined 1st–10th 1.5, 11th–18th 1, 19th–26th 0.5, later 0). Change it if HR decides otherwise.</>
+                      : 'Pick the Date of Joining to fill in the joining month\'s Earned Leave.'}
+                    {' '}1.5 days are then added automatically on the 1st of every month.
+                  </div>
+                </div>
+              )}
             </div>
           ) : (
             <div className="form-row">
@@ -2495,6 +2753,14 @@ export default function EmployeesPage() {
         onClose={() => setSalaryEmp(null)}
         employee={salaryEmp}
         tenantId={tenant?.id}
+      />
+
+      <RaniwalaSalaryChangeModal
+        show={!!salaryChangeEmp}
+        onClose={() => setSalaryChangeEmp(null)}
+        employee={salaryChangeEmp}
+        tenantId={tenant?.id}
+        onSaved={fetchData}
       />
 
       <PromotionModal
@@ -2588,6 +2854,12 @@ function PromotionModal({ show, onClose, employee, tenantId, currentUserId, sala
 
   const handleSave = async () => {
     if (!form.effectiveDate) return showToast('Effective date is required', 'error');
+    // Salary-private (Raniwala): never from an earlier month — those months'
+    // salary and payslips stay as they were (user, 30 Nov 2026). Back pay
+    // goes through Payroll → Difference → Arrears.
+    if (salaryPrivate && form.effectiveDate < thisMonthStartIst()) {
+      return showToast('The effective date cannot be before the 1st of this month. For back pay, add an Arrear (Payroll → Difference → Arrears).', 'error');
+    }
     if (salaryPrivate) {
       if (!form.newDesignation && !formGross && !formCtc) return showToast('Enter new designation, new gross and/or new CTC', 'error');
     } else if (!form.newDesignation && !formCtc) {
@@ -2653,6 +2925,7 @@ function PromotionModal({ show, onClose, employee, tenantId, currentUserId, sala
             <div className="form-group">
               <label className="form-label">Effective Date *</label>
               <input type="date" className="form-input" value={form.effectiveDate}
+                min={salaryPrivate ? thisMonthStartIst() : undefined}
                 onChange={e => setForm({ ...form, effectiveDate: e.target.value })} />
               {laterMonth && (
                 <div className="form-hint">

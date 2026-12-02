@@ -112,6 +112,87 @@ export async function updateTaskStatus(id, status) {
   return { error };
 }
 
+const LEAVER_PROFILE_COLUMNS = 'id, first_name, middle_name, last_name, employee_id, essl_employee_code, department, designation, division, outlet_id, outlet_location, manager_id, join_date, status, role';
+
+/**
+ * Every leaver, for the Master Report's Leavers sheet — one row per person:
+ *  * each employee's latest offboarding (any status: In Progress = serving
+ *    notice, Completed = left, Cancelled = withdrawn), with its checklist
+ *    progress; a non-cancelled offboarding wins over a cancelled one;
+ *  * staff set Inactive by hand with no offboarding — their last attendance
+ *    day stands in for the exit date (`source: 'manual'`, `exit_date` null
+ *    when they never punched).
+ * `month` = the exit month 'YYYY-MM' (last working day, else exit date).
+ * Not date-scoped: the page picks the months.
+ */
+export async function fetchLeaversReport(tenantId) {
+  const [offRes, inactiveRes] = await Promise.all([
+    supabase.from('offboarding_processes')
+      .select('id, profile_id, status, reason, applied_on, exit_date, last_working_day, notes, created_at, tasks:offboarding_process_tasks(status)')
+      .eq('tenant_id', tenantId),
+    supabase.from('profiles').select(LEAVER_PROFILE_COLUMNS)
+      .eq('tenant_id', tenantId).neq('status', 'Active').in('role', STAFF_ROLES),
+  ]);
+  if (offRes.error || inactiveRes.error) return { data: [], error: offRes.error || inactiveRes.error };
+
+  // One offboarding per person: the latest non-cancelled, else the latest cancelled.
+  const rank = (p) => [p.status === 'Cancelled' ? 0 : 1, p.exit_date || '', p.created_at || ''];
+  const better = (a, b) => {
+    const [ra, rb] = [rank(a), rank(b)];
+    for (let i = 0; i < ra.length; i++) if (ra[i] !== rb[i]) return ra[i] > rb[i];
+    return false;
+  };
+  const processByProfile = {};
+  (offRes.data || []).forEach((p) => {
+    if (!processByProfile[p.profile_id] || better(p, processByProfile[p.profile_id])) processByProfile[p.profile_id] = p;
+  });
+
+  const profileById = Object.fromEntries((inactiveRes.data || []).map((p) => [p.id, p]));
+  // Offboardings of people still Active (serving notice, or cancelled).
+  const missing = Object.keys(processByProfile).filter((id) => !profileById[id]);
+  for (let i = 0; i < missing.length; i += 200) {
+    const { data, error } = await supabase.from('profiles').select(LEAVER_PROFILE_COLUMNS)
+      .eq('tenant_id', tenantId).in('id', missing.slice(i, i + 200));
+    if (error) return { data: [], error };
+    (data || []).forEach((p) => { profileById[p.id] = p; });
+  }
+
+  // Inactive with no offboarding: their last attendance day.
+  const manualIds = (inactiveRes.data || []).filter((p) => !processByProfile[p.id]).map((p) => p.id);
+  const lastAtt = {};
+  for (let i = 0; i < manualIds.length; i += 20) {
+    const res = await Promise.all(manualIds.slice(i, i + 20).map((id) => supabase.from('attendance')
+      .select('date').eq('tenant_id', tenantId).eq('profile_id', id)
+      .order('date', { ascending: false }).limit(1).maybeSingle()));
+    res.forEach(({ data }, j) => { if (data?.date) lastAtt[manualIds[i + j]] = data.date; });
+  }
+
+  const rows = [];
+  Object.values(processByProfile).forEach((p) => {
+    const emp = profileById[p.profile_id];
+    if (!emp || !STAFF_ROLES.includes(emp.role)) return;
+    const tasks = p.tasks || [];
+    const exitOn = p.last_working_day || p.exit_date || null;
+    rows.push({
+      emp, source: 'offboarding', processId: p.id, status: p.status,
+      reason: p.reason || '', notes: p.notes || '', appliedOn: p.applied_on || null,
+      exitDate: p.exit_date || null, lastWorkingDay: p.last_working_day || null,
+      month: exitOn ? exitOn.slice(0, 7) : null,
+      tasksTotal: tasks.length, tasksDone: tasks.filter((t) => t.status === 'Done').length,
+    });
+  });
+  manualIds.forEach((id) => {
+    const emp = profileById[id];
+    const exitOn = lastAtt[id] || null;
+    rows.push({
+      emp, source: 'manual', processId: null, status: 'Inactive (no offboarding)',
+      reason: '', notes: '', appliedOn: null, exitDate: null, lastWorkingDay: exitOn,
+      month: exitOn ? exitOn.slice(0, 7) : null, tasksTotal: 0, tasksDone: 0,
+    });
+  });
+  return { data: rows, error: null };
+}
+
 /**
  * Monthly joiners/leavers for the last `months` calendar months (oldest
  * first), plus turnover % = leavers / average headcount that month. An exit

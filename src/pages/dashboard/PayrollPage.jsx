@@ -11,9 +11,9 @@ import { listPayrollEmployees } from '@/services/employeeService';
 import { listComponents } from '@/services/salaryService';
 import { listActiveAdvances } from '@/services/advanceService';
 import { fetchAllTenantAttendance, fetchTenantAttendanceInRange } from '@/services/attendanceService';
-import { fmt, monthLabel, calcSalary, calcPfEsic, calcOtPay, calcPayableOvertimeHours, getInitials, getAvatarColor, getWeeklyOffDaysInMonth, getTenantWeeklyOffDays, calcWeeklyOffSettlement, computeLateDeductionDays, isFullPaidDayStatus, HIGH_SALARY_THRESHOLD, fullName, scopedToOutlet, currentFinancialYear, isRaniwalaTenant, isRaniwalaHrLogin, raniwalaPayableOtHours, isWeeklyOffDate, calcRaniwalaOtPay, todayStr, dateStr } from '@/lib/helpers';
+import { fmt, monthLabel, calcSalary, calcPfEsic, calcOtPay, calcPayableOvertimeHours, getInitials, getAvatarColor, getWeeklyOffDaysInMonth, getTenantWeeklyOffDays, calcWeeklyOffSettlement, computeLateDeductionDays, isFullPaidDayStatus, HIGH_SALARY_THRESHOLD, fullName, scopedToOutlet, currentFinancialYear, isRaniwalaTenant, isRaniwalaNonPayrollLogin, raniwalaPayableOtHours, isWeeklyOffDate, calcRaniwalaOtPay, todayStr, dateStr } from '@/lib/helpers';
 import { calendarPaidDays } from '@/lib/paidDays';
-import { calcRaniwalaPay, probationEndDate, parseBreakdown, isRaniwalaFactoryOutlet, factoryOtSeparate, raniwalaSplitFor, monthEndDate, raniwalaPartPay, partSlipDetails, partFromLine, RANIWALA_SPLIT_MONTHS } from '@/lib/raniwalaPayroll';
+import { calcRaniwalaPay, incentiveActiveIn, probationEndDate, parseBreakdown, isRaniwalaFactoryOutlet, factoryOtSeparate, raniwalaSplitFor, monthEndDate, raniwalaPartPay, partSlipDetails, partFromLine, raniwalaPfMandatory, raniwalaPfStatus, hasUan, RANIWALA_SPLIT_MONTHS, raniwalaShownCtc, raniwalaFallbackIncrement } from '@/lib/raniwalaPayroll';
 import { fetchPayrollSettings } from '@/services/payrollSettingsService';
 import { fetchPayrollMonthInputs, savePayrollMonthInputs, subscribePayrollMonthInputs } from '@/services/payrollMonthInputsService';
 import RaniwalaPayrollSection from '@/components/payroll/RaniwalaPayrollSection';
@@ -26,6 +26,7 @@ import { fetchHolidaysInRange } from '@/services/holidayService';
 import { settleWeeklyOffForMonth, fetchMonthlySettlements } from '@/services/compOffService';
 import { fetchActiveTaxSlab, fetchDeclarationsForTenant } from '@/services/taxService';
 import { fetchPendingSalaryAdditions } from '@/services/salaryAdditionsService';
+import { listMonthlyIncentives } from '@/services/incentiveService';
 import { withSalariesAsOf } from '@/services/employeeSalaryService';
 import * as XLSX from 'xlsx';
 
@@ -106,6 +107,8 @@ export default function RunPayrollPage() {
   const [taxSlab,       setTaxSlab]       = useState(null);
   const [declarationsByProfile, setDeclarationsByProfile] = useState({});
   const [pendingAdditions, setPendingAdditions] = useState([]);
+  // Raniwala: Payroll › Incentive rows paid this month (see calcRaniwalaPay).
+  const [incentives, setIncentives] = useState([]);
   const [lastWithheld,  setLastWithheld]  = useState([]);
   const [payrollSettings, setPayrollSettings] = useState({});
   // A month HR pays in two runs (Raniwala, Sept 2026): the stored part runs,
@@ -116,6 +119,10 @@ export default function RunPayrollPage() {
   // PF ticks changed on a part that is already run, not saved yet.
   const [partPfEdits, setPartPfEdits]           = useState({});
   const [partBusy, setPartBusy]                 = useState(false);
+  // Raniwala Salary Sheet review: kept here so it stays open across the
+  // reload after Finalize / Reopen (the section unmounts while loading).
+  const [sheetReviewOpen, setSheetReviewOpen]   = useState(false);
+  const [finalizing, setFinalizing]             = useState(false);
   const raniwala = isRaniwalaTenant(tenant);
   const split = useMemo(() => (raniwala ? raniwalaSplitFor(payrollYear, payrollMonth) : null), [raniwala, payrollYear, payrollMonth]);
 
@@ -215,7 +222,7 @@ export default function RunPayrollPage() {
       const today = todayStr();
       const edgeBefore = [dateStr(new Date(payrollYear, payrollMonth, 1 - edge)), dateStr(new Date(payrollYear, payrollMonth, 0))];
       const edgeAfter = [dateStr(new Date(payrollYear, payrollMonth + 1, 1)), dateStr(new Date(payrollYear, payrollMonth + 1, edge))];
-      const [empsRes, compsRes, advsRes, payCompRes, payNonCompRes, attRes, otRes, compOffRes, settleRes, taxSlabRes, declRes, additionsRes, holidaysRes, leavesRes, leaveTypesRes, settingsRes, partRunsRes, edgeBeforeRes, edgeAfterRes, sandwichRes, inputsRes] = await Promise.all([
+      const [empsRes, compsRes, advsRes, payCompRes, payNonCompRes, attRes, otRes, compOffRes, settleRes, taxSlabRes, declRes, additionsRes, holidaysRes, leavesRes, leaveTypesRes, settingsRes, partRunsRes, edgeBeforeRes, edgeAfterRes, sandwichRes, inputsRes, incentivesRes] = await Promise.all([
         listPayrollEmployees(tenant.id, `${monthKey}-01`).then((res) => withSalariesAsOf(tenant, res, dateStr(new Date(payrollYear, payrollMonth + 1, 0)))),
         listComponents(tenant.id),
         listActiveAdvances(tenant.id),
@@ -237,9 +244,10 @@ export default function RunPayrollPage() {
         sandwich && edgeAfter[0] < today ? fetchTenantAttendanceInRange(tenant.id, ...edgeAfter) : none,
         sandwich ? fetchLeaveSandwichDays(tenant.id, payrollMonth, payrollYear) : none,
         fetchPayrollMonthInputs(tenant.id, payrollMonth, payrollYear),
+        raniwala ? listMonthlyIncentives(tenant.id) : none,
       ]);
       // Raniwala: the HR logins are not paid — never in the run or the sheet.
-      const emps = scopedToOutlet(empsRes.data, outletProfileIds, 'id').filter((e) => !(raniwala && isRaniwalaHrLogin(e)));
+      const emps = scopedToOutlet(empsRes.data, outletProfileIds, 'id').filter((e) => !(raniwala && isRaniwalaNonPayrollLogin(e)));
       setEmployees(emps);
       setComponents(compsRes.data);
       setAdvances(scopedToOutlet(advsRes.data, outletProfileIds));
@@ -251,6 +259,8 @@ export default function RunPayrollPage() {
       setTaxSlab(taxSlabRes.data || null);
       setDeclarationsByProfile(declRes.data || {});
       setPendingAdditions(scopedToOutlet(additionsRes.data || [], outletProfileIds));
+      if (incentivesRes.error) showToast('Incentives did not load — reload the page before processing payroll', 'error');
+      setIncentives((incentivesRes.data || []).filter((i) => incentiveActiveIn(i, payrollYear, payrollMonth)));
       setPayrollSettings(raniwala ? settingsRes.data || {} : {});
       setPartRuns(splitParts ? partRunsRes.data || {} : {});
       setPartPfEdits({});
@@ -377,6 +387,9 @@ export default function RunPayrollPage() {
     });
   }, [tenant?.id, payrollMonth, payrollYear, raniwala, split]);
 
+  // The slip's employee as of the payroll month: its CTC and the month's increment.
+  const detailEmp = detailSlip ? employees.find((x) => x.id === detailSlip.profile_id) : null;
+
   // A Raniwala slip shows the leave balance on the month's last day.
   useEffect(() => {
     setDetailLeave(null);
@@ -432,9 +445,11 @@ export default function RunPayrollPage() {
           // HR changed the PF tick after the run: the same days and gross,
           // worked out again with the new tick (sheet amounts kept).
           const edit = partPfEdits[p.part]?.[emp.id];
-          if (edit !== undefined && edit !== (stored.pfOn !== false)) {
+          // PF cannot be unticked where it is compulsory (Basic of 25,000 or less).
+          if (edit !== undefined && edit !== (stored.pfOn !== false) && (edit || !raniwalaPfMandatory(Number(stored.gross) || 0))) {
             const redone = raniwalaPartPay({
               gross: Number(stored.gross) || 0, paidDays: Number(stored.paidDays) || 0, monthDays: workDays, pfOn: edit,
+              actualGross: Number(stored.actualGross) || 0,
               pfRule: p.pfRule, otPay: Number(stored.overtime) || 0, otHours: Number(stored.overtimeHours) || 0,
             });
             return { emp, settings, stored: true, edited: true, line: { ...redone, part: p.part, label: p.label, sheet: stored.sheet || null } };
@@ -443,10 +458,14 @@ export default function RunPayrollPage() {
         }
         const otHours = emp.overtime_applicable
           ? (attByProfile[emp.id] || []).filter((a) => a.date >= p.fromDate && a.date <= p.toDate)
-            .reduce((sum, a) => sum + raniwalaPayableOtHours(a.total_hours, isWeeklyOffDate(a.date, tenant, outletById[emp.outlet_id], emp)), 0)
+            .reduce((sum, a) => sum + raniwalaPayableOtHours(a.total_hours, isWeeklyOffDate(a.date, tenant, outletById[emp.outlet_id], emp), a.half_leave_work, a.after_shift_hours), 0)
           : 0;
-        const pfDefault = storedById[p.part - 1]?.[emp.id]?.pfOn ?? (settings?.pf_applicable !== false);
-        const pfOn = partPf[p.part]?.[emp.id] ?? pfDefault;
+        // A UAN keeps PF on, unless HR switched this month off (raniwalaPfStatus).
+        // HR's Yes / No from a Master Report import wins over the compulsory rule.
+        // CTC = Gross means no PF above the compulsory Basic (raniwalaCtcIsGross).
+        const pfRule = raniwalaPfStatus({ gross, uan: hasUan(emp), settings, year: payrollYear, month: payrollMonth, ctc: emp.salary_ctc });
+        const pfDefault = storedById[p.part - 1]?.[emp.id]?.pfOn ?? pfRule.on;
+        const pfOn = pfRule.reason === 'compulsory' || (partPf[p.part]?.[emp.id] ?? pfDefault);
         const line = raniwalaPartPay({
           gross, monthDays: workDays, pfRule: p.pfRule, pfOn,
           actualGross: emp.actual_gross || 0,
@@ -458,7 +477,7 @@ export default function RunPayrollPage() {
       });
       return [p.part, rows];
     }));
-  }, [split, partRuns, employees, payrollSettings, attByProfile, partPf, partPfEdits, partDayOverrides, workDays, tenant, outletById]);
+  }, [split, partRuns, employees, payrollSettings, attByProfile, partPf, partPfEdits, partDayOverrides, workDays, tenant, outletById, payrollYear, payrollMonth]);
 
   const raniwalaRows = useMemo(() => {
     if (!raniwala) return [];
@@ -481,7 +500,7 @@ export default function RunPayrollPage() {
       // see raniwalaPayableOtHours. On their weekly off every hour counts.
       // HR's OT hours for the month, where set, replace the worked-out ones.
       const otHours = hrOtHours[emp.id] ?? (emp.overtime_applicable
-        ? (attByProfile[emp.id] || []).reduce((sum, a) => sum + raniwalaPayableOtHours(a.total_hours, isWeeklyOffDate(a.date, tenant, outletById[emp.outlet_id], emp)), 0)
+        ? (attByProfile[emp.id] || []).reduce((sum, a) => sum + raniwalaPayableOtHours(a.total_hours, isWeeklyOffDate(a.date, tenant, outletById[emp.outlet_id], emp), a.half_leave_work, a.after_shift_hours), 0)
         : 0);
       const otBase = emp.actual_gross || emp.ctc || 0;
       const otPay = calcRaniwalaOtPay(otBase, workDays, otHours);
@@ -500,15 +519,20 @@ export default function RunPayrollPage() {
         otPay: ot ? 0 : otPay,
         actualGross: emp.actual_gross || 0,
         additions: pendingAdditions.filter((a) => a.profile_id === emp.id),
+        incentives: incentives.filter((i) => i.profile_id === emp.id),
         advances: advances.filter((a) => a.profile_id === emp.id),
         lateDays: lateDays[emp.id] || 0,
         presentDays: presentDays[emp.id] ?? null,
+        uan: hasUan(emp),
+        // The month's CTC (withSalariesAsOf): CTC = Gross means no PF above
+        // the compulsory Basic (raniwalaCtcIsGross).
+        ctc: emp.salary_ctc ?? null,
       };
       // Two-run month: the final slip is the two parts added up.
       if (partLineById) inputs.parts = partLineById.map((byId) => byId[emp.id]);
       return { emp, settings, inputs, ot, pay: calcRaniwalaPay({ ...inputs, settings, probationEnd: probationEndDate(emp, settings) }) };
     });
-  }, [raniwala, split, partRows, employees, payrollSettings, attByProfile, workDayOverrides, workDays, payrollYear, payrollMonth, pendingAdditions, advances, tenant, outletById, lateDays, presentDays, hrOtHours]);
+  }, [raniwala, split, partRows, employees, payrollSettings, attByProfile, workDayOverrides, workDays, payrollYear, payrollMonth, pendingAdditions, incentives, advances, tenant, outletById, lateDays, presentDays, hrOtHours]);
 
   // Raniwala: machine codes for the Setup check's "punching with no employee".
   const [esslCodes, setEsslCodes] = useState(null);
@@ -612,7 +636,48 @@ export default function RunPayrollPage() {
     setPayrollYear(y);
   };
 
-  const handleProcess = async (group) => {
+  // Raniwala Salary Sheet review › Finalize: anything typed is saved, the
+  // payroll is processed from exactly the reviewed figures (if it is not
+  // already) and the payslips are released — the final salary sheet and the
+  // employees' payslips are then the same numbers. Reopen = Revert.
+  const finalizeSalarySheet = async () => {
+    if (finalizing) return;
+    setFinalizing(true);
+    try {
+      if (!(await flushInputs())) return;
+      let run = processedCompliance;
+      let withheld = [];
+      if (!run) {
+        const result = await handleProcess('Compliance', { finalize: true });
+        if (!result) return;
+        withheld = result.withheld;
+        const { data, error } = await fetchPayroll(tenant.id, payrollMonth, payrollYear, 'Compliance');
+        if (error || !data) {
+          showToast('Payroll processed, but it could not be released: ' + (error?.message || 'run not found') + '. Use Release to employees.', 'error');
+          fetchData();
+          return;
+        }
+        run = data;
+      }
+      if (!run.released_at) {
+        const { error } = await setPayrollReleased(run.id, true, profile.id);
+        if (error) {
+          showToast('Payroll processed, but not released: ' + error.message + '. Use Release to employees.', 'error');
+          fetchData();
+          return;
+        }
+      }
+      const skipped = withheld.length ? ` — ${withheld.length} withheld employee(s) skipped` : '';
+      showToast(`${monthLabel(payrollMonth, payrollYear)} salary sheet finalized and released to employees${skipped}`, 'success');
+      fetchData();
+    } finally {
+      setFinalizing(false);
+    }
+  };
+
+  // `finalize`: called from finalizeSalarySheet, which reloads and reports
+  // itself. Returns { withheld } once processed, nothing when it stopped.
+  const handleProcess = async (group, { finalize = false } = {}) => {
     // Raniwala has one run for everyone; PF/ESIC follow the salary rules.
     const emps = raniwala ? employees : group === 'Compliance' ? complianceEmps : nonComplianceEmps;
     if (emps.length === 0) return showToast('No employees in this group to process', 'error');
@@ -731,11 +796,14 @@ export default function RunPayrollPage() {
         }
       }
 
+      if (finalize) return { withheld: withheld || [] };
       const withheldNote = withheld?.length ? ` — ${withheld.length} employee${withheld.length > 1 ? 's' : ''} skipped (withheld)` : '';
       showToast(`${raniwala ? 'Payroll' : group + ' payroll'} processed for ${monthLabel(payrollMonth, payrollYear)}${withheldNote}`, 'success');
       fetchData();
+      return { withheld: withheld || [] };
     } catch (err) {
       showToast('Processing failed: ' + err.message, 'error');
+      return null;
     } finally {
       setProc(false);
     }
@@ -889,6 +957,10 @@ export default function RunPayrollPage() {
               onSavePartPf={savePartPfChanges}
               onDiscardPartPf={discardPartPfChanges}
               onRelease={toggleRelease}
+              reviewOpen={sheetReviewOpen}
+              onReviewOpen={setSheetReviewOpen}
+              onFinalize={finalizeSalarySheet}
+              finalizing={finalizing}
             />
           ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 24 }}>
@@ -952,7 +1024,7 @@ export default function RunPayrollPage() {
         footer={<button className="btn btn-outline" onClick={() => setDetailSlip(null)}>Close</button>}
       >
         {detailSlip && (parseBreakdown(detailSlip).raniwala
-          ? <RaniwalaPayslip slip={detailSlip} breakdown={parseBreakdown(detailSlip)} ctc={employees.find((x) => x.id === detailSlip.profile_id)?.salary_ctc} leave={detailLeave} companyName={tenant?.company_name} monthText={monthLabel(payrollMonth, payrollYear)} />
+          ? <RaniwalaPayslip slip={detailSlip} breakdown={parseBreakdown(detailSlip)} ctc={raniwalaShownCtc(detailEmp?.slip_ctc ?? detailEmp?.salary_ctc, parseBreakdown(detailSlip).raniwala, payrollYear, payrollMonth)} increment={raniwalaFallbackIncrement(detailEmp, payrollYear, payrollMonth)} leave={detailLeave} companyName={tenant?.company_name} monthText={monthLabel(payrollMonth, payrollYear)} />
           : <PayslipDetail slip={detailSlip} companyName={tenant?.company_name} />)}
       </Modal>
     </>

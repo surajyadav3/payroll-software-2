@@ -12,6 +12,11 @@ export const ATTENDANCE_NOTICE_TYPES = [
   'regularize_request_rejected',
   'leave_request_approved',
   'leave_request_rejected',
+  // HR changed / cancelled an approved leave, filed one for the employee, or
+  // a leave's unpaid days moved: the day's label and the paid days change.
+  'leave_request_updated',
+  'leave_balance_updated',
+  'leave_unpaid_days',
   'leave_worked_day_result',
   'l1_request_decided',
   'early_late_grace',

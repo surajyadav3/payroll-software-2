@@ -19,13 +19,13 @@ const solid = (argb) => ({ type: 'pattern', pattern: 'solid', fgColor: { argb } 
 // Columns that are text, not rupees.
 const TEXT_KEYS = new Set([
   'OUTLET', 'EMP CODE', 'EMPLOYEE NAME', 'DIVISION', 'DEPARTMENT', 'DESIGNATION', 'DATE OF JOINING', 'ARREAR REMARK',
-  'BANK NAME', 'BANK ACCOUNT NO',
+  'BANK NAME', 'BANK ACCOUNT NO', 'IFSC',
 ]);
 // Counts / percentages — numbers, but not summed as rupees.
 const isCountKey = (k) => /DAYS|RETENTION %|\(Y\/N\)|^EMPLOYEES$/.test(k);
 const isMoneyKey = (k) => !TEXT_KEYS.has(k) && !isCountKey(k);
 
-const WIDTHS = { 'OUTLET': 22, 'EMP CODE': 10, 'EMPLOYEE NAME': 28, 'DIVISION': 16, 'DEPARTMENT': 18, 'DESIGNATION': 20, 'DATE OF JOINING': 13, 'ARREAR REMARK': 28, 'BANK NAME': 18, 'BANK ACCOUNT NO': 20 };
+const WIDTHS = { 'OUTLET': 22, 'EMP CODE': 10, 'EMPLOYEE NAME': 28, 'DIVISION': 16, 'DEPARTMENT': 18, 'DESIGNATION': 20, 'DATE OF JOINING': 13, 'ARREAR REMARK': 28, 'BANK NAME': 18, 'BANK ACCOUNT NO': 20, 'IFSC': 14 };
 
 /** A valid, unique Excel sheet name (31 chars, no []:*?/\). */
 function sheetName(name, used) {

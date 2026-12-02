@@ -8,6 +8,8 @@ import { useAuth } from '@/context/AuthContext';
 import { submitRegularizeRequest, listMyRegularizeRequests } from '@/services/attendanceService';
 import { fetchMyQuota, SELF_LIMIT } from '@/services/requestQuotaService';
 import { todayStr, fmtTime12, fullName, regularizeMinDate, regularizeWindowLabel, isRaniwalaTenant } from '@/lib/helpers';
+import RegularizeHoursSummary from '@/components/RegularizeHoursSummary';
+import { regularizeShiftRulesOn, fetchEmployeeShift, checkRegularizeTimes, cappedReasonNote, splitRegularizeReason } from '@/lib/regularizeHours';
 
 const STATUS_BADGE = {
   Pending:  'badge-warning',
@@ -19,7 +21,7 @@ const STATUS_BADGE = {
 // my_l1_members) — the list and the request are that employee's. `openFor`
 // ({ date, clockInTime, clockOutTime }) opens the form for that day.
 export function RegularizeContent({ member = null, openFor = null } = {}) {
-  const { profile: me, tenant } = useAuth();
+  const { profile: me, tenant, user } = useAuth();
   const profile = member || me;
   const [requests,  setRequests]  = useState([]);
   const [loading,   setLoading]   = useState(true);
@@ -30,6 +32,15 @@ export function RegularizeContent({ member = null, openFor = null } = {}) {
   const [form, setForm] = useState({
     date: todayStr(), clockInTime: '', clockOutTime: '', reason: '',
   });
+  // Shift-hours rule (Raniwala + pilot account): total hours + cap at the shift on the request form.
+  const regPilot = !member && regularizeShiftRulesOn(tenant, me?.email || user?.email);
+  const [regShift, setRegShift] = useState(null);
+  useEffect(() => {
+    if (!regPilot) return;
+    let cancelled = false;
+    fetchEmployeeShift(profile, tenant, form.date).then((s) => { if (!cancelled) setRegShift(s); });
+    return () => { cancelled = true; };
+  }, [regPilot, profile, tenant, form.date]);
 
   const fetchRequests = useCallback(async () => {
     if (!profile) return;
@@ -57,8 +68,8 @@ export function RegularizeContent({ member = null, openFor = null } = {}) {
   const openModal = () => {
     setForm({
       date: todayStr(),
-      clockInTime:  tenant?.shift_start || '',
-      clockOutTime: tenant?.shift_end   || '',
+      clockInTime:  (regPilot && regShift?.start) || tenant?.shift_start || '',
+      clockOutTime: (regPilot && regShift?.end)   || tenant?.shift_end   || '',
       reason: '',
     });
     setShowModal(true);
@@ -75,22 +86,31 @@ export function RegularizeContent({ member = null, openFor = null } = {}) {
     setShowModal(true);
   }, [openFor, tenant]);
 
+  // No punches on this form, so the Clock-In is kept and the Clock-Out moves when capping.
+  const regCheck = regPilot ? checkRegularizeTimes(form.clockInTime, form.clockOutTime, regShift, 'in') : null;
+
   const handleSubmit = async () => {
     if (!form.date) return showToast('Please select the date', 'error');
     if (form.date > todayStr()) return showToast('Cannot request regularization for a future date', 'error');
     if (form.date < regularizeMinDate(tenant)) return showToast(`Regularization can only be requested for ${regularizeWindowLabel(tenant)}`, 'error');
     if (!form.clockInTime) return showToast('Clock-in time is required', 'error');
     if (!form.clockOutTime) return showToast('Clock-out time is required', 'error');
-    if (form.clockInTime >= form.clockOutTime) return showToast('Clock-out must be after clock-in', 'error');
+    if (regCheck?.state === 'error') return showToast(regCheck.message, 'error');
+    if (!regPilot && form.clockInTime >= form.clockOutTime) return showToast('Clock-out must be after clock-in', 'error');
     if (!form.reason.trim()) return showToast('Reason is required', 'error');
+    const sendIn  = regCheck?.state === 'capped' ? regCheck.inTime  : form.clockInTime;
+    const sendOut = regCheck?.state === 'capped' ? regCheck.outTime : form.clockOutTime;
+    const sendReason = regCheck?.state === 'capped'
+      ? `${form.reason.trim()} ${cappedReasonNote(form.clockInTime, form.clockOutTime, regCheck)}`
+      : form.reason.trim();
 
     setSubmitting(true);
     try {
       const { error, tier } = await submitRegularizeRequest(tenant.id, profile.id, {
         date:         form.date,
-        clockInTime:  form.clockInTime,
-        clockOutTime: form.clockOutTime,
-        reason:       form.reason.trim(),
+        clockInTime:  sendIn,
+        clockOutTime: sendOut,
+        reason:       sendReason,
       }, { autoApprovalEnabled, autoApprovalLimit, asL1: !!member });
       if (error) throw error;
       const msg = member
@@ -194,9 +214,18 @@ export function RegularizeContent({ member = null, openFor = null } = {}) {
                             {fmtTime12(req.clock_out_time)}
                           </span>
                         </div>
+                        {splitRegularizeReason(req.reason).picked && (() => {
+                          const { picked, cappedTo } = splitRegularizeReason(req.reason);
+                          return (
+                            <div style={{ fontSize: 11, marginTop: 3, color: 'var(--warning)' }}>
+                              <i className="fas fa-cut" style={{ marginRight: 4 }} />
+                              You picked {picked.in} → {picked.out} ({picked.total}); requested your {cappedTo} shift
+                            </div>
+                          );
+                        })()}
                       </td>
                       <td style={{ fontSize: 12, color: 'var(--text-secondary)', maxWidth: 260 }}>
-                        {req.reason}
+                        {splitRegularizeReason(req.reason).text || '—'}
                       </td>
                       <td>
                         <span className={`badge ${STATUS_BADGE[req.status] || 'badge-secondary'}`}>
@@ -227,7 +256,7 @@ export function RegularizeContent({ member = null, openFor = null } = {}) {
             <button className="btn btn-outline" onClick={() => setShowModal(false)} disabled={submitting}>
               Cancel
             </button>
-            <button className="btn btn-primary" onClick={handleSubmit} disabled={submitting}>
+            <button className="btn btn-primary" onClick={handleSubmit} disabled={submitting || regCheck?.state === 'error'}>
               {submitting
                 ? <><div className="spinner" style={{ width: 16, height: 16, borderWidth: 2 }} /> Submitting…</>
                 : <><i className="fas fa-paper-plane" /> Submit Request</>}
@@ -256,6 +285,7 @@ export function RegularizeContent({ member = null, openFor = null } = {}) {
               onChange={e => setForm({ ...form, clockOutTime: e.target.value })} />
           </div>
         </div>
+        {regPilot && <RegularizeHoursSummary check={regCheck} shift={regShift} />}
         <div className="form-group">
           <label className="form-label">Reason *</label>
           <textarea

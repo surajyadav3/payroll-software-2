@@ -12,6 +12,9 @@ import {
   CANDIDATE_SOURCES, MANUAL_SOURCES, RESUME_ACCEPT, RESUME_MAX_BYTES,
 } from '@/services/hiringService';
 import { fullName, fmt } from '@/lib/helpers';
+import { useFeatures } from '@/context/FeatureContext';
+import { listScreeningScores } from '@/services/atsService';
+import { VERDICTS } from '@/lib/ats/atsEngine';
 
 const STAGE_BADGE = (stage) => stage === 'Rejected' ? 'badge-danger' : stage === 'Withdrawn' ? 'badge-secondary' : 'badge-info';
 const HC_STATUS_BADGE = { Pending: 'badge-warning', Approved: 'badge-success', Rejected: 'badge-danger' };
@@ -34,6 +37,9 @@ export default function RecruitmentPipelinePage() {
   const [referrals, setReferrals] = useState([]);
   const [offerLetters, setOfferLetters] = useState([]);
   const [loading, setLoading] = useState(true);
+  const { isEnabled } = useFeatures();
+  const atsOn = isEnabled('ats_screening');
+  const [atsScores, setAtsScores] = useState({});
 
   const [pipelineFor, setPipelineFor] = useState(null); // headcount_request row
   const [drillInto, setDrillInto] = useState(null);      // referral row
@@ -57,7 +63,12 @@ export default function RecruitmentPipelinePage() {
     } finally {
       setLoading(false);
     }
-  }, [tenant]);
+    // Resume Screening scores — separate so the pipeline still loads if they can't be read.
+    if (atsOn) {
+      const { data } = await listScreeningScores(tenant.id);
+      setAtsScores(Object.fromEntries(data.map((x) => [x.referral_id, x])));
+    }
+  }, [tenant, atsOn]);
 
   useEffect(() => { fetchData(); }, [fetchData]);
 
@@ -225,10 +236,10 @@ export default function RecruitmentPipelinePage() {
             <div className="card">
               <div className="table-wrap">
                 <table>
-                  <thead><tr><th>Candidate</th><th>Role</th><th>Source</th><th>Stage</th><th>Added</th><th></th></tr></thead>
+                  <thead><tr><th>Candidate</th><th>Role</th>{atsOn && <th>ATS</th>}<th>Source</th><th>Stage</th><th>Added</th><th></th></tr></thead>
                   <tbody>
                     {filteredCandidates.length === 0 ? (
-                      <tr><td colSpan={6} style={{ textAlign: 'center', color: 'var(--text-muted)', padding: 40 }}>No candidates match these filters.</td></tr>
+                      <tr><td colSpan={atsOn ? 7 : 6} style={{ textAlign: 'center', color: 'var(--text-muted)', padding: 40 }}>No candidates match these filters.</td></tr>
                     ) : filteredCandidates.map((r) => (
                       <tr key={r.id}>
                         <td>
@@ -236,6 +247,17 @@ export default function RecruitmentPipelinePage() {
                           <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>{[r.candidate_email, r.candidate_phone].filter(Boolean).join(' · ')}</div>
                         </td>
                         <td style={{ fontSize: 12 }}>{r.job_postings?.title || '—'}</td>
+                        {atsOn && (
+                          <td>
+                            {atsScores[r.id] ? (
+                              <button type="button" className={`badge ${(VERDICTS[atsScores[r.id].verdict] || VERDICTS.no_criteria).badge}`} style={{ border: 0, cursor: 'pointer' }}
+                                title={(VERDICTS[atsScores[r.id].verdict] || VERDICTS.no_criteria).label}
+                                onClick={() => navigate(`/resume-screening?job=${r.job_posting_id}&candidate=${r.id}`)}>
+                                {atsScores[r.id].score ?? (VERDICTS[atsScores[r.id].verdict] || VERDICTS.no_criteria).label}
+                              </button>
+                            ) : <span style={{ color: 'var(--text-muted)', fontSize: 12 }}>—</span>}
+                          </td>
+                        )}
                         <td>
                           <span className={`badge ${SOURCE_BADGE[r.source || 'Referral']}`}>{r.source || 'Referral'}</span>
                           {(r.source || 'Referral') === 'Referral' && r.referred_by_profile && <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>by {fullName(r.referred_by_profile)}</div>}
@@ -316,6 +338,11 @@ export default function RecruitmentPipelinePage() {
               {drillInto.candidate_email && <a href={`mailto:${drillInto.candidate_email}`}>{drillInto.candidate_email}</a>}
               {drillInto.candidate_phone && <a href={`tel:${drillInto.candidate_phone}`}>{drillInto.candidate_phone}</a>}
               {drillInto.resume_file_path && <button className="btn btn-outline btn-sm" onClick={() => openResume(drillInto.resume_file_path)}><i className="fas fa-file-lines" style={{ marginRight: 4 }} />Resume</button>}
+              {atsOn && drillInto.resume_file_path && (
+                <button className="btn btn-outline btn-sm" onClick={() => navigate(`/resume-screening?job=${drillInto.job_posting_id}&candidate=${drillInto.id}`)}>
+                  <i className="fas fa-ranking-star" style={{ marginRight: 4 }} />Resume report{atsScores[drillInto.id]?.score != null ? ` · ${atsScores[drillInto.id].score}` : ''}
+                </button>
+              )}
             </div>
             {drillInto.notes && <p style={{ fontSize: 12, whiteSpace: 'pre-wrap', background: 'var(--bg)', padding: 10, borderRadius: 8, margin: '0 0 12px' }}>{drillInto.notes}</p>}
 

@@ -2,7 +2,7 @@
 // Run: node --test tests/unit
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { calendarPaidDays } from '../../src/lib/paidDays.js';
+import { calendarPaidDays, rangePaidDays, rangePaidSummary, rangePaidDaysSpan, namedLeaveByDate, showsNamedLeave, showsSandwichAbsent, leaveDayLabel } from '../../src/lib/paidDays.js';
 
 // September 2026: 30 days, Sundays on 6/13/20/27, Mondays on 7/14/21/28.
 // October 2026: 31 days, Sundays on 4/11/18/25.
@@ -393,4 +393,198 @@ test('presentDates / unpaidDates list the days behind presentDays / unpaidDays, 
   const none = oct({ attByDate: {} });
   assert.equal(sum(none.unpaidDates), none.unpaidDays);
   assert.equal(none.presentDates.length, 0);
+});
+
+test('sandwich (user 13 Nov): a date HR took out of the rule stays paid — Sunday 8 Nov 2026', () => {
+  // Absent Sat 7 and Mon 9 Nov, Sunday 8 between them.
+  const run = (t) => calendarPaidDays({
+    year: 2026, month: 10, emp: emp(), tenant: t, outlet: office, today: '2026-12-05',
+    attByDate: worked(11, { '2026-11-07': null, '2026-11-09': null }),
+  });
+  const ruled = run(sandwichTenant);
+  assert.deepEqual(ruled.sandwichDates, ['2026-11-08']);
+  assert.equal(ruled.paidDays, 27);
+  const exempt = run({ ...sandwichTenant, sandwich_exempt_dates: ['2026-11-08'] });
+  assert.deepEqual(exempt.sandwichDates, []);
+  assert.equal(exempt.paidDays, 28);
+  // Only that date: Sunday 15 between two absences is still lost.
+  const other = calendarPaidDays({
+    year: 2026, month: 10, emp: emp(), tenant: { ...sandwichTenant, sandwich_exempt_dates: ['2026-11-08'] }, outlet: office,
+    today: '2026-12-05', attByDate: worked(11, { '2026-11-14': null, '2026-11-16': null }),
+  });
+  assert.deepEqual(other.sandwichDates, ['2026-11-15']);
+});
+
+// Master Report's Attendance Register (Raniwala): paid days over any range.
+const both = () => ({ ...worked(9), ...worked(10) });
+const range = (fromDate, toDate, over = {}) => rangePaidDays({
+  fromDate, toDate, emp: emp(), tenant, outlet: office, attByDate: both(), today: '2026-11-10', ...over,
+});
+
+test('rangePaidDays: whole months sum to the calendar days, a part month to its own days', () => {
+  assert.equal(range('2026-09-01', '2026-10-31'), 61);
+  assert.equal(range('2026-09-07', '2026-09-13'), 7); // Mon–Sun, Sunday paid
+  assert.equal(range('2026-09-28', '2026-10-04'), 7); // across the month end
+});
+
+test('rangePaidDays: an absent day and half of a Half Day come off, as on Run Payroll', () => {
+  const att = { ...both(), '2026-09-08': { status: 'Absent' }, '2026-09-09': { status: 'Half Day' } };
+  assert.equal(range('2026-09-07', '2026-09-13', { attByDate: att }), 5.5);
+  const sep = calendarPaidDays({ year: 2026, month: 8, emp: emp(), tenant, outlet: office, attByDate: att, today: '2026-11-10' });
+  assert.equal(range('2026-09-01', '2026-09-30', { attByDate: att }), sep.paidBeforeLate);
+});
+
+test('rangePaidDays: stops at today; an empty or reversed range is 0', () => {
+  // Sun 1 Nov paid, Mon 2 Nov absent, today (3 Nov, not punched yet) not counted.
+  assert.equal(range('2026-11-01', '2026-11-30', { attByDate: {}, today: '2026-11-03' }), 1);
+  assert.equal(range('2026-10-05', '2026-10-01'), 0);
+  assert.equal(range('', '2026-10-01'), 0);
+});
+
+test('rangePaidDaysSpan: the whole months plus the edge days', () => {
+  assert.deepEqual(rangePaidDaysSpan('2026-09-07', '2026-10-15', 3), { from: '2026-08-29', to: '2026-11-03' });
+});
+
+test('HR weekly off (20261126_6): a weekday HR set as weekly off is paid, not absent, not present', () => {
+  // Wed 14 Oct: no punch would be absent; HR's Weekly Off makes it a paid off day.
+  const absent = oct({ attByDate: workedOn(10, 0, { '2026-10-14': null }) });
+  const off = oct({ attByDate: workedOn(10, 0, { '2026-10-14': 'Weekly Off' }) });
+  assert.equal(absent.paidDays, 30);
+  assert.equal(off.paidDays, 31);
+  assert.equal(off.presentDays, absent.presentDays);
+  assert.equal(off.unpaidDates.length, 0);
+});
+
+test('HR weekly off is never sandwiched, and counts as an off day for its neighbours', () => {
+  // Absent Tue 13 and Thu 15 around HR's Weekly Off on Wed 14: only 13 and 15 are lost.
+  const r = oct({ attByDate: workedOn(10, 0, { '2026-10-13': 'Absent', '2026-10-14': 'Weekly Off', '2026-10-15': 'Absent' }) });
+  assert.equal(r.paidDays, 29);
+  assert.deepEqual(r.sandwichDates, []);
+  // Absent Fri 9, HR Weekly Off Sat 10, usual Sunday 11, absent Mon 12: the
+  // Sunday's neighbours step over Saturday, so the Sunday is sandwiched.
+  const s = oct({ attByDate: workedOn(10, 0, { '2026-10-09': 'Absent', '2026-10-10': 'Weekly Off', '2026-10-12': 'Absent' }) });
+  assert.deepEqual(s.sandwichDates, ['2026-10-11']);
+  assert.equal(s.paidDays, 28);
+});
+
+test('HR holiday (20261128_4): paid like an HR weekly off, never sandwiched, reads as Holiday', () => {
+  const absent = oct({ attByDate: workedOn(10, 0, { '2026-10-14': null }) });
+  const hol = oct({ attByDate: workedOn(10, 0, { '2026-10-14': 'Holiday' }) });
+  assert.equal(absent.paidDays, 30);
+  assert.equal(hol.paidDays, 31);
+  assert.equal(hol.presentDays, absent.presentDays);
+  // Absent on both sides: the HR holiday stays paid.
+  const r = oct({ attByDate: workedOn(10, 0, { '2026-10-13': 'Absent', '2026-10-14': 'Holiday', '2026-10-15': 'Absent' }) });
+  assert.equal(r.paidDays, 29);
+  assert.deepEqual(r.sandwichDates, []);
+});
+
+test('rangePaidSummary: never present in the month -> 0 paid, every weekly off / holiday unpaid (exempt dates too)', () => {
+  // Abhijit Dutta, Nov 2026: no attendance at all. Sundays 1/8/15/22, Diwali
+  // holiday Mon 9 Nov, 8-11 Nov exempt from the sandwich rule.
+  const sandwichTenant = {
+    weekly_off_days: [0], sandwich_rule_enabled: true, sandwich_rule_from: '2026-10-01',
+    sandwich_exempt_dates: ['2026-11-08', '2026-11-09', '2026-11-10', '2026-11-11'],
+  };
+  const r = rangePaidSummary({
+    fromDate: '2026-11-01', toDate: '2026-11-26', emp: emp(), tenant: sandwichTenant, outlet: office,
+    attByDate: {}, holidays: [{ date: '2026-11-09', outlet_id: null }], today: '2026-11-27', edgeDays: 3,
+  });
+  assert.equal(r.paidDays, 0);
+  assert.deepEqual(r.sandwichDates, ['2026-11-01', '2026-11-08', '2026-11-09', '2026-11-15', '2026-11-22']);
+});
+
+test('from Nov 2026 a half-day leave date with no punch or Absent is a Half Day: other half present, paid in full', () => {
+  // November 2026: 30 days, Sundays on 1/8/15/22/29. Thu 12 Nov = Jaishri Dhir (409).
+  const half = (date, half_day = 'first_half', leave_type = 'Earned Leave') => ({ start_date: date, end_date: date, leave_type, half_day });
+  const att = worked(11, { '2026-11-12': null, '2026-11-13': null, '2026-11-16': null });
+  att['2026-11-11'] = { status: 'Absent', total_hours: 0 };
+  const r = calendarPaidDays({
+    year: 2026, month: 10, emp: emp(), tenant, outlet: office, attByDate: att, today: '2026-12-05',
+    leaves: [
+      half('2026-11-11', 'second_half'),             // scored Absent: half present
+      half('2026-11-12'),                            // no punch: half present
+      half('2026-11-13', 'first_half', 'Unpaid Leave'), // unpaid half: the leave half is still lost
+      half('2026-11-16'), half('2026-11-16', 'second_half'), // both halves: a day of leave, not present
+    ],
+    unpaidLeaveTypes: ['Unpaid Leave'],
+  });
+  assert.equal(r.unpaidDays, 0.5);
+  assert.equal(r.paidDays, 29.5);
+  assert.equal(r.presentDays, 21 + 1.5);  // 21 full days + three half days
+  assert.ok(r.presentDates.some((d) => d.date === '2026-11-12' && d.days === 0.5));
+});
+
+test('before Nov 2026 a half-day leave date with no punch keeps its missing half unpaid', () => {
+  const r = sept({
+    attByDate: worked(9, { '2026-09-02': null }),
+    leaves: [{ start_date: '2026-09-02', end_date: '2026-09-02', leave_type: 'Earned Leave', half_day: 'first_half' }],
+  });
+  assert.equal(r.unpaidDays, 0.5);
+});
+
+test('Own Marriage / Misfortune Leave (incl. an Earned Leave HR switched to one): named on its days, paid in full', () => {
+  // HR edited an Earned Leave of Tue 17 - Wed 18 Nov to Own Marriage Leave, and Fri 20 Nov to
+  // Misfortune Leave: unpaid_days is 0 again (trg_leave_unpaid_days) and the EL went back.
+  // 18 Nov's row was left Absent, 20 Nov has no row at all: still paid, never absent.
+  const att = worked(11, { '2026-11-17': 'Leave', '2026-11-18': 'Absent', '2026-11-20': null });
+  const leaves = [
+    { start_date: '2026-11-17', end_date: '2026-11-18', leave_type: 'Own Marriage Leave', half_day: null, unpaid_days: 0 },
+    { start_date: '2026-11-20', end_date: '2026-11-20', leave_type: 'Misfortune Leave', half_day: null, unpaid_days: 0 },
+  ];
+  const r = calendarPaidDays({
+    year: 2026, month: 10, emp: emp(), tenant, outlet: office, attByDate: att, today: '2026-12-05',
+    leaves, unpaidLeaveTypes: ['Unpaid Leave'],
+  });
+  assert.equal(r.unpaidDays, 0);
+  assert.equal(r.paidDays, 30);
+
+  const byDate = namedLeaveByDate(leaves, '2026-11-01', '2026-11-30', ['Unpaid Leave']);
+  assert.deepEqual(byDate, { '2026-11-17': 'Own Marriage Leave', '2026-11-18': 'Own Marriage Leave', '2026-11-20': 'Misfortune Leave' });
+  assert.ok(showsNamedLeave(byDate['2026-11-18'], { status: 'Absent', total_hours: 0 }));
+  assert.ok(showsNamedLeave(byDate['2026-11-20'], undefined));
+  assert.ok(!showsNamedLeave(byDate['2026-11-17'], { status: 'Present', total_hours: 8 })); // came in: punches stand
+  assert.deepEqual(namedLeaveByDate([{ ...leaves[0], leave_type: 'Earned Leave' }], '2026-11-01', '2026-11-30'), {});
+});
+
+test('Unpaid Leave days (unpaid type, or Earned Leave past its balance) are named "Unpaid Leave" and not paid', () => {
+  const ul = { start_date: '2026-11-17', end_date: '2026-11-17', leave_type: 'Unpaid Leave', half_day: null };
+  const el = { start_date: '2026-11-19', end_date: '2026-11-21', leave_type: 'Earned Leave', half_day: null, unpaid_days: 2 };
+  assert.equal(leaveDayLabel(ul, '2026-11-17', ['Unpaid Leave']), 'Unpaid Leave');
+  assert.equal(leaveDayLabel(el, '2026-11-19', ['Unpaid Leave']), null);           // covered by the balance
+  assert.equal(leaveDayLabel(el, '2026-11-20', ['Unpaid Leave']), 'Unpaid Leave'); // LOP tail
+  const att = worked(11, { '2026-11-17': 'Leave', '2026-11-19': 'Leave', '2026-11-20': 'Leave', '2026-11-21': 'Leave' });
+  const r = calendarPaidDays({
+    year: 2026, month: 10, emp: emp(), tenant, outlet: office, attByDate: att, today: '2026-12-05',
+    leaves: [ul, el], unpaidLeaveTypes: ['Unpaid Leave'],
+  });
+  assert.equal(r.unpaidDays, 3);
+  assert.equal(r.paidDays, 27);
+});
+
+test('sandwich: a weekly off inside an Unpaid Leave, or between two unpaid leaves, is unpaid and shown Absent', () => {
+  const sandwichTenant = { ...tenant, sandwich_rule_enabled: true, sandwich_rule_from: '2026-10-20' };
+  // Unpaid Leave Sat 14 - Mon 16 Nov: the DB marks Sun 15 'Leave' too.
+  const ul = { start_date: '2026-11-14', end_date: '2026-11-16', leave_type: 'Unpaid Leave', half_day: null };
+  const att = worked(11, { '2026-11-14': 'Leave', '2026-11-15': 'Leave', '2026-11-16': 'Leave' });
+  const r = calendarPaidDays({
+    year: 2026, month: 10, emp: emp(), tenant: sandwichTenant, outlet: office, attByDate: att, today: '2026-12-05',
+    leaves: [ul], unpaidLeaveTypes: ['Unpaid Leave'], edgeDays: 3,
+  });
+  assert.equal(r.unpaidDays, 3);
+  assert.deepEqual(r.sandwichDates, ['2026-11-15']);
+  assert.ok(showsSandwichAbsent(new Set(r.sandwichDates), '2026-11-15', att['2026-11-15']));
+  // Earned Leave over the same days: the Sunday is leave, paid.
+  const paid = calendarPaidDays({
+    year: 2026, month: 10, emp: emp(), tenant: sandwichTenant, outlet: office, attByDate: att, today: '2026-12-05',
+    leaves: [{ ...ul, leave_type: 'Earned Leave' }], unpaidLeaveTypes: ['Unpaid Leave'], edgeDays: 3,
+  });
+  assert.equal(paid.unpaidDays, 0);
+  // Came in on the Saturday: the Sunday is paid (punches first).
+  const cameIn = calendarPaidDays({
+    year: 2026, month: 10, emp: emp(), tenant: sandwichTenant, outlet: office,
+    attByDate: { ...att, '2026-11-14': { status: 'Present', total_hours: 9 } }, today: '2026-12-05',
+    leaves: [{ ...ul, start_date: '2026-11-15' }], unpaidLeaveTypes: ['Unpaid Leave'], edgeDays: 3,
+  });
+  assert.deepEqual(cameIn.sandwichDates, []);
 });

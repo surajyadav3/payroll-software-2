@@ -65,14 +65,18 @@ async function fetchAllPages(build, pageSize = 1000) {
  * outlets that observe no holidays). RLS
  * scopes every table to the caller's team at Raniwala.
  */
-export async function fetchTeamMonth(tenantId, meId, year, month) {
+export async function fetchTeamMonth(tenantId, meId, year, month, { wholeCompany = false } = {}) {
   const { data: directory, error: dirErr } = await supabase
     .from('profile_directory')
     .select(DIRECTORY_COLS)
     .eq('tenant_id', tenantId);
   if (dirErr) return { error: dirErr };
 
-  const team = collectTeam(directory || [], meId).filter((p) => p.status === 'Active');
+  // Raniwala Management (20261126_4) reviews the whole company, not a team.
+  const team = (wholeCompany
+    ? (directory || []).filter((p) => p.id !== meId && p.role !== 'superadmin')
+    : collectTeam(directory || [], meId)
+  ).filter((p) => p.status === 'Active');
   const ids = team.map((p) => p.id);
   const first = dateStr(new Date(year, month, 1));
   const last = dateStr(new Date(year, month + 1, 0));
@@ -81,17 +85,26 @@ export async function fetchTeamMonth(tenantId, meId, year, month) {
     return { directory: directory || [], team: [], details: [], attendance: [], leaves: [], wfh: [], holidays: [], outlets: [], error: null };
   }
 
+  // The whole company is ~300 ids — too long for an `in (...)` URL, so
+  // filter by company there and drop rows outside the team afterwards.
+  const scope = (q) => (wholeCompany ? q.eq('tenant_id', tenantId) : q.in('profile_id', ids));
+  const idSet = new Set(ids);
+  const inTeam = (res) => (wholeCompany && res.data ? { ...res, data: res.data.filter((r) => idSet.has(r.profile_id ?? r.id)) } : res);
+
   const [details, attendance, leaves, wfh, holidays, outlets] = await Promise.all([
-    supabase.from('profiles').select('id, phone, join_date, weekly_holiday').in('id', ids),
-    fetchAllPages(() => supabase.from('attendance').select('profile_id, date, status')
-      .in('profile_id', ids).gte('date', first).lte('date', last).order('date')),
-    supabase.from('leave_requests')
-      .select('id, profile_id, leave_type, start_date, end_date, status, current_stage, duration_days, half_day, half_day_from, half_day_to')
-      .in('profile_id', ids).in('status', ['Pending', 'Approved'])
+    (wholeCompany
+      ? fetchAllPages(() => supabase.from('profiles').select('id, phone, join_date, weekly_holiday').eq('tenant_id', tenantId).order('id'))
+      : supabase.from('profiles').select('id, phone, join_date, weekly_holiday').in('id', ids)).then(inTeam),
+    fetchAllPages(() => scope(supabase.from('attendance').select('profile_id, date, status'))
+      .gte('date', first).lte('date', last).order('date').order('profile_id')).then(inTeam),
+    fetchAllPages(() => scope(supabase.from('leave_requests')
+      .select('id, profile_id, leave_type, start_date, end_date, status, current_stage, duration_days, half_day, half_day_from, half_day_to'))
+      .in('status', ['Pending', 'Approved'])
       .lte('start_date', last)
-      .gte('end_date', first),
-    supabase.from('wfh_requests').select('profile_id, from_date, to_date').in('profile_id', ids).eq('status', 'Approved')
-      .lte('from_date', last).gte('to_date', first),
+      .gte('end_date', first)
+      .order('id')).then(inTeam),
+    fetchAllPages(() => scope(supabase.from('wfh_requests').select('profile_id, from_date, to_date')).eq('status', 'Approved')
+      .lte('from_date', last).gte('to_date', first).order('profile_id')).then(inTeam),
     supabase.from('holidays').select('date, name, outlet_id').eq('tenant_id', tenantId).gte('date', first).lte('date', last),
     supabase.from('outlets').select('id, name, weekly_off_days, weekly_off_per_employee, holidays_enabled').eq('tenant_id', tenantId),
   ]);

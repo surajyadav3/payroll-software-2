@@ -6,7 +6,8 @@ import BulkApproveBar, { BulkHeadCell, BulkRowCell } from '@/components/BulkAppr
 import { useBulkApproval } from '@/hooks/useBulkApproval';
 import { useRequestOutletScope } from '@/context/OutletViewContext';
 import { listPunchApprovals, reviewPunches } from '@/services/punchApprovalService';
-import { fmt, fmtTime12, getInitials, getAvatarColor, scopedToOutlet, matchesSearch } from '@/lib/helpers';
+import { fmt, fmtTime12, getInitials, getAvatarColor, scopedToOutlet, matchesSearch, isViewOnlyReviewer } from '@/lib/helpers';
+import { useAuth } from '@/context/AuthContext';
 import { exportRequestSheet, fmtExportDateTime } from '@/lib/requestExport';
 
 const STATUS_FILTERS = [
@@ -22,6 +23,9 @@ const STATUS_BADGE = { pending: 'badge-warning', approved: 'badge-success', reje
 // ESSL machine. Their hours only count once approved here. One row per
 // employee per day, so a clock-in and clock-out are reviewed together.
 export default function PunchApprovalsPage() {
+  const { profile } = useAuth();
+  // Management sees every punch, like HR, but never approves one.
+  const viewOnly = isViewOnlyReviewer(profile);
   const outletProfileIds = useRequestOutletScope();
   const [status, setStatus] = useState('pending');
   const [punches, setPunches] = useState([]);
@@ -79,7 +83,7 @@ export default function PunchApprovalsPage() {
     rows: days,
     loading,
     getId: (d) => d.attendance_id,
-    canAct: (d) => d.pendingIds.length > 0,
+    canAct: (d) => !viewOnly && d.pendingIds.length > 0,
     noun: 'day',
     onDone: fetchPunches,
     // review_punches takes a list, so every selected day goes in one call.
@@ -150,7 +154,7 @@ export default function PunchApprovalsPage() {
                   <th>Punches</th>
                   <th>Approver</th>
                   <th>Reviewed</th>
-                  <th>Actions</th>
+                  {!viewOnly && <th>Actions</th>}
                 </tr>
               </thead>
               <tbody>
@@ -202,7 +206,7 @@ export default function PunchApprovalsPage() {
                           </>
                         ) : '—'}
                       </td>
-                      <td>
+                      {!viewOnly && <td>
                         {d.pendingIds.length > 0 && (
                           <div style={{ display: 'flex', gap: 4 }}>
                             <button
@@ -223,7 +227,7 @@ export default function PunchApprovalsPage() {
                             </button>
                           </div>
                         )}
-                      </td>
+                      </td>}
                     </tr>
                   );
                 })}

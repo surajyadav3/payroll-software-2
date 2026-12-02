@@ -9,7 +9,7 @@ import {
   listMyTravelRequests, listTenantTravelRequests, createTravelRequest,
   updateTravelRequestStatus, deleteTravelRequest, TRAVEL_MODES,
 } from '@/services/travelService';
-import { fmt, fullName, todayStr } from '@/lib/helpers';
+import { fmt, fullName, todayStr, isViewOnlyReviewer } from '@/lib/helpers';
 import { exportRequestSheet, fmtExportDateTime } from '@/lib/requestExport';
 
 const STATUS_BADGE = { Pending: 'badge-warning', Approved: 'badge-success', Rejected: 'badge-danger' };
@@ -19,6 +19,9 @@ function blankLeg() { return { from_city: '', to_city: '', travel_date: todayStr
 export default function TravelRequestsPage() {
   const { profile, tenant } = useAuth();
   const canManage = profile?.role === 'admin' || profile?.role === 'manager' || profile?.role === 'superadmin';
+  // Management sees every request in the company but cannot decide or file one.
+  const viewOnly = isViewOnlyReviewer(profile);
+  const seesAll = canManage || viewOnly;
   const [rows, setRows]     = useState([]);
   const [loading, setLoading] = useState(true);
   const [showModal, setShowModal] = useState(false);
@@ -29,12 +32,12 @@ export default function TravelRequestsPage() {
     if (!profile || !tenant) return;
     setLoading(true);
     try {
-      const { data } = canManage ? await listTenantTravelRequests(tenant.id) : await listMyTravelRequests(profile.id);
+      const { data } = seesAll ? await listTenantTravelRequests(tenant.id) : await listMyTravelRequests(profile.id);
       setRows(data);
     } finally {
       setLoading(false);
     }
-  }, [profile, tenant, canManage]);
+  }, [profile, tenant, seesAll]);
 
   useEffect(() => { fetchData(); }, [fetchData]);
 
@@ -70,7 +73,7 @@ export default function TravelRequestsPage() {
 
   const exportList = () => {
     exportRequestSheet(rows.map((r) => ({
-      ...(canManage ? {
+      ...(seesAll ? {
         'Emp Code': r.profile?.employee_id || '',
         Employee: fullName(r.profile),
         Department: r.profile?.department || '',
@@ -85,7 +88,7 @@ export default function TravelRequestsPage() {
     })), {
       sheet: 'Travel Requests',
       file: 'travel requests',
-      widths: [...(canManage ? [10, 24, 18] : []), 30, 13, 13, 50, 12, 10, 22],
+      widths: [...(seesAll ? [10, 24, 18] : []), 30, 13, 13, 50, 12, 10, 22],
     });
   };
 
@@ -98,7 +101,7 @@ export default function TravelRequestsPage() {
             <button className="btn btn-outline" onClick={exportList} disabled={loading || rows.length === 0}>
               <i className="fas fa-file-excel" style={{ marginRight: 6 }} />Export
             </button>
-            <button className="btn btn-primary" onClick={() => setShowModal(true)}><i className="fas fa-plus" /> New Request</button>
+            {!viewOnly && <button className="btn btn-primary" onClick={() => setShowModal(true)}><i className="fas fa-plus" /> New Request</button>}
           </div>
         </div>
 
@@ -109,14 +112,14 @@ export default function TravelRequestsPage() {
             <BulkApproveBar bulk={bulk} />
             <div className="table-wrap">
               <table>
-                <thead><tr><BulkHeadCell bulk={bulk} />{canManage && <th>Employee</th>}<th>Purpose</th><th>Dates</th><th>Legs</th><th>Est. Cost</th><th>Status</th><th>Actions</th></tr></thead>
+                <thead><tr><BulkHeadCell bulk={bulk} />{seesAll && <th>Employee</th>}<th>Purpose</th><th>Dates</th><th>Legs</th><th>Est. Cost</th><th>Status</th><th>Actions</th></tr></thead>
                 <tbody>
                   {rows.length === 0 ? (
-                    <tr><td colSpan={canManage ? 7 : 6} style={{ textAlign: 'center', color: 'var(--text-muted)', padding: 40 }}>No travel requests yet</td></tr>
+                    <tr><td colSpan={seesAll ? 7 : 6} style={{ textAlign: 'center', color: 'var(--text-muted)', padding: 40 }}>No travel requests yet</td></tr>
                   ) : rows.map((r) => (
                     <tr key={r.id}>
                       <BulkRowCell bulk={bulk} row={r} />
-                      {canManage && <td>{fullName(r.profile)}</td>}
+                      {seesAll && <td>{fullName(r.profile)}</td>}
                       <td>{r.purpose}</td>
                       <td>{fmt.date(r.from_date)} – {fmt.date(r.to_date)}</td>
                       <td style={{ fontSize: 12 }}>{(r.legs || []).map((l) => `${l.from_city}→${l.to_city}`).join(', ') || '—'}</td>
@@ -127,7 +130,7 @@ export default function TravelRequestsPage() {
                           <button className="btn btn-outline btn-sm" disabled={bulk.busy} onClick={() => setStatus(r.id, 'Approved')}>Approve</button>{' '}
                           <button className="btn btn-outline btn-sm" style={{ color: 'var(--danger)' }} disabled={bulk.busy} onClick={() => setStatus(r.id, 'Rejected')}>Reject</button>
                         </>}
-                        {!canManage && r.status === 'Pending' && (
+                        {!seesAll && r.status === 'Pending' && (
                           <button className="btn btn-outline btn-sm" style={{ color: 'var(--danger)' }} onClick={async () => { await deleteTravelRequest(r.id); fetchData(); }}>Withdraw</button>
                         )}
                       </td>

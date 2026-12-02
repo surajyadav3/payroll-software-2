@@ -95,6 +95,7 @@ const HR_WORKFORCE_ITEMS = [
       { label: 'Leave Balances', href: '/leave-balances', featureKey: 'leave_setup' },
       { label: 'Org Structure', href: '/org-structure', featureKey: 'org_hierarchy' },
       { label: 'Assets', href: '/assets', featureKey: 'assets' },
+      { label: 'Joining Forms', href: '/joining-forms', featureKey: 'joining_forms' },
       { label: 'Onboarding', href: '/onboarding', featureKey: 'onboarding' },
       { label: 'Offboarding', href: '/offboarding', featureKey: 'offboarding' },
       { label: 'Grievances', href: '/grievances', featureKey: 'grievances' },
@@ -166,6 +167,7 @@ const NAV_CONFIG = {
           flyout: [
             { label: 'Job Postings', href: '/hiring', featureKey: 'hiring' },
             { label: 'Recruitment Pipeline', href: '/recruitment-pipeline', featureKey: 'recruitment_pipeline' },
+            { label: 'Resume Screening', href: '/resume-screening', featureKey: 'ats_screening' },
             { label: 'Headcount Requests', href: '/headcount-requests', featureKey: 'headcount_requests' },
             { label: 'Interviews', href: '/interviews', featureKey: 'interviews' },
             { label: 'Offer Letters', href: '/offer-letters', featureKey: 'offer_letters' },
@@ -199,6 +201,8 @@ const NAV_CONFIG = {
             { label: 'Difference', href: '/pf-difference', featureKey: 'run_payroll', raniwalaOnly: true },
             // Who got an increment, from when, from how much to how much + salary month by month.
             { label: 'Increment List', href: '/increments', featureKey: 'run_payroll', raniwalaOnly: true },
+            // A monthly amount per employee, paid as an arrear on the paid days until HR removes it.
+            { label: 'Incentive', href: '/incentives', featureKey: 'run_payroll', raniwalaOnly: true },
           ],
         },
       ],
@@ -270,6 +274,7 @@ const NAV_CONFIG = {
           flyout: [
             { label: 'Job Postings', href: '/hiring', featureKey: 'hiring' },
             { label: 'Recruitment Pipeline', href: '/recruitment-pipeline', featureKey: 'recruitment_pipeline' },
+            { label: 'Resume Screening', href: '/resume-screening', featureKey: 'ats_screening' },
             { label: 'Headcount Requests', href: '/headcount-requests', featureKey: 'headcount_requests' },
             { label: 'Interviews', href: '/interviews', featureKey: 'interviews' },
             { label: 'Offer Letters', href: '/offer-letters', featureKey: 'offer_letters' },
@@ -328,6 +333,53 @@ const NAV_CONFIG = {
             { label: 'Special Requests', href: '/manager-special-requests', featureKey: 'special_requests' },
           ],
         },
+      ],
+    },
+    {
+      title: 'Growth',
+      items: [
+        { label: 'Performance', icon: 'fa-trophy', href: '/performance', flyout: PERFORMANCE_FLYOUT_BASE },
+      ],
+    },
+    {
+      title: 'Company',
+      items: [
+        { label: 'Company', icon: 'fa-building', href: '/announcements', flyout: COMPANY_FLYOUT },
+        HELP_NAV_ITEM,
+      ],
+    },
+  ],
+  // Raniwala Management (20261126_4): review every HR record, read-only, and
+  // what payroll paid. No Me / My Finances — no own attendance, leave or payslips.
+  management: [
+    {
+      title: 'Overview',
+      items: [HOME_NAV_ITEM, MEETINGS_NAV_ITEM],
+    },
+    WORK_SECTION,
+    {
+      title: 'Workforce',
+      items: [
+        { label: 'All Employees', icon: 'fa-users', href: '/manager-employees', featureKey: 'employees' },
+        {
+          label: 'Requests', icon: 'fa-inbox', href: '/manager-leaves',
+          flyout: [
+            { label: 'Leave Requests', href: '/manager-leaves', featureKey: 'leave_requests' },
+            { label: 'Punch Approvals', href: '/manager-punch-approvals', featureKey: 'attendance', raniwalaOnly: true },
+            { label: 'Regularize Attendance', href: '/manager-regularize', featureKey: 'regularize_attendance' },
+            { label: 'WFH Requests', href: '/manager-wfh-requests', featureKey: 'wfh_requests' },
+            { label: 'Verification Requests', href: '/verification-requests', featureKey: 'profile_verification' },
+            { label: 'Special Requests', href: '/manager-special-requests', featureKey: 'special_requests' },
+            { label: 'Expense Claims', href: '/expense-claims', featureKey: 'expense_claims' },
+            { label: 'Travel Requests', href: '/travel-requests', featureKey: 'travel_requests' },
+          ],
+        },
+      ],
+    },
+    {
+      title: 'Finance',
+      items: [
+        { label: 'Financial Summary', icon: 'fa-chart-pie', href: '/financial-summary', featureKey: 'run_payroll' },
       ],
     },
     {
@@ -722,10 +774,10 @@ export default function Sidebar({ open = false, onClose = () => {} }) {
   if (!profile) return null;
 
   const role = profile.role || 'employee';
-  // Management (Raniwala owners) use the HOD portal, scoped to their own org below them.
+  // Management (Raniwala owners) get their own read-only menu (NAV_CONFIG.management).
   const hrSupport = isHrSupport(profile);
   const navKey = hrSupport ? 'hrSupport'
-    : (role === 'manager' && isRaniwalaTenant(tenant)) || role === 'hod' || role === 'management' ? 'raniwalaManager' : role;
+    : (role === 'manager' && isRaniwalaTenant(tenant)) || role === 'hod' ? 'raniwalaManager' : role;
   const rawSections = NAV_CONFIG[navKey] || NAV_CONFIG.employee;
 
   // Fill in the Outlets flyout from live data, then strip anything the

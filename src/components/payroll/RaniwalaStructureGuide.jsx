@@ -25,7 +25,7 @@ const rulesFor = (ceiling) => [
   },
   {
     name: 'ESIC Employee (deduction)',
-    rule: `Only when Basic is below ${fmt(R.esicBasicLimit)}: ${R.esicEmployeeRate}% of Basic. Basic of ${fmt(R.esicBasicLimit)} or more: 0.`,
+    rule: `Only when Basic is ${fmt(R.esicBasicLimit)} or less: ${R.esicEmployeeRate}% of Basic. Basic above ${fmt(R.esicBasicLimit)}: 0.`,
     by: 'Automatic',
   },
   {
@@ -40,7 +40,7 @@ const rulesFor = (ceiling) => [
   },
   {
     name: 'ESIC Employer (contribution)',
-    rule: `Only when Basic is below ${fmt(R.esicBasicLimit)}: ${R.esicEmployerRate}% of Basic, paid by the company on top of the salary. Otherwise 0.`,
+    rule: `Only when Basic is ${fmt(R.esicBasicLimit)} or less: ${R.esicEmployerRate}% of Basic, paid by the company on top of the salary. Otherwise 0.`,
     by: 'Automatic',
   },
   {
@@ -97,8 +97,8 @@ function SalaryBreakup({ pfRule }) {
       ? `Basic ${fmt(m.basic)} is ${fmt(b.pfCeiling)} or more, so PF is capped: ${fmt(m.pfEmployee)} from the employee, ${fmt(m.pfEmployer)} from the company.`
       : `Basic ${fmt(m.basic)} is below ${fmt(b.pfCeiling)}, so PF is ${R.pfEmployeeRate}% = ${fmt(m.pfEmployee)} from the employee and ${R.pfEmployerRate}% = ${fmt(m.pfEmployer)} from the company.`,
     b.esicApplicable
-      ? `Basic ${fmt(m.basic)} is below ${fmt(R.esicBasicLimit)}, so ESIC applies: ${fmt(m.esicEmployee)} from the employee, ${fmt(m.esicEmployer)} from the company.`
-      : `Basic ${fmt(m.basic)} is ${fmt(R.esicBasicLimit)} or more, so there is no ESIC for the employee or the company.`,
+      ? `Basic ${fmt(m.basic)} is not above ${fmt(R.esicBasicLimit)}, so ESIC applies: ${fmt(m.esicEmployee)} from the employee, ${fmt(m.esicEmployer)} from the company.`
+      : `Basic ${fmt(m.basic)} is above ${fmt(R.esicBasicLimit)}, so there is no ESIC for the employee or the company.`,
     `CTC is gross ${fmt(m.gross)} + PF Employer ${fmt(m.pfEmployer)} + ESIC Employer ${fmt(m.esicEmployer)} = ${fmt(m.ctc)} per month.`,
   ];
 
@@ -139,14 +139,14 @@ function SalaryBreakup({ pfRule }) {
 
               {heading('Deductions', 'var(--danger-light)', 'var(--danger)')}
               {row('PF Employee', `${R.pfEmployeeRate}% (of Basic Salary${pfNote})`, fmt(m.pfEmployee), fmt(y.pfEmployee))}
-              {row('ESIC Employee', b.esicApplicable ? `${R.esicEmployeeRate}% (of Basic Salary)` : `Not applicable (Basic not below ${fmt(R.esicBasicLimit)})`, fmt(m.esicEmployee), fmt(y.esicEmployee))}
+              {row('ESIC Employee', b.esicApplicable ? `${R.esicEmployeeRate}% (of Basic Salary)` : `Not applicable (Basic above ${fmt(R.esicBasicLimit)})`, fmt(m.esicEmployee), fmt(y.esicEmployee))}
               {row('Retention', b.retentionPercent ? `${b.retentionPercent}% (of Gross Salary), probation only` : 'None', fmt(m.retention), '—')}
               {row('Payable Amount during probation', '', fmt(m.payableInProbation), '—', bold)}
               {row('Payable Amount after probation', '', fmt(m.payableAfterProbation), fmt(y.payableAfterProbation), bold)}
 
               {heading('Contribution (paid by the company)', 'var(--success-light)', 'var(--success)')}
               {row('PF Employer', `${R.pfEmployerRate}% (of Basic Salary${pfNote})`, fmt(m.pfEmployer), fmt(y.pfEmployer))}
-              {row('ESIC Employer', b.esicApplicable ? `${R.esicEmployerRate}% (of Basic Salary)` : `Not applicable (Basic not below ${fmt(R.esicBasicLimit)})`, fmt(m.esicEmployer), fmt(y.esicEmployer))}
+              {row('ESIC Employer', b.esicApplicable ? `${R.esicEmployerRate}% (of Basic Salary)` : `Not applicable (Basic above ${fmt(R.esicBasicLimit)})`, fmt(m.esicEmployer), fmt(y.esicEmployer))}
               {row('CTC', 'Gross + PF Employer + ESIC Employer', fmt(m.ctc), fmt(y.ctc), bold)}
             </tbody>
           </table>

@@ -3,7 +3,7 @@ import { supabase } from '@/lib/supabase';
 import { createEmployee, updateEmployeeAdmin } from '@/services/employeeService';
 import { listDepartments } from '@/services/tenantService';
 import { setDirectManager } from '@/services/orgHierarchyService';
-import { todayStr, phoneToPlaceholderEmail, normalizePhone } from '@/lib/helpers';
+import { todayStr, phoneToPlaceholderEmail, normalizePhone, parseWeeklyHoliday, formatWeeklyHoliday } from '@/lib/helpers';
 
 /**
  * The identifier actually used for the Supabase Auth account: the real email
@@ -187,10 +187,11 @@ const normalizeRole = (raw) => {
   return ROLE_VALUES.has(r) ? r : 'employee';
 };
 
-const WEEKDAY_RE = /^(sun|mon|tue|wed|thu|fri|sat)/i;
+// 'sat, sun' / 'Saturday & Sunday' → 'Saturday, Sunday'; 'Flexible' kept; blank → 'Sunday'.
 const normalizeWeeklyHoliday = (raw) => {
   const cleaned = cleanText(raw);
-  return WEEKDAY_RE.test(cleaned) ? toTitleCase(cleaned) : (cleaned || 'Sunday');
+  const days = parseWeeklyHoliday(cleaned);
+  return days.length ? formatWeeklyHoliday(days) : (cleaned || 'Sunday');
 };
 
 // ============================================================
@@ -532,11 +533,18 @@ async function resolveDepartments(tenantId, mappedRows) {
 // Outlet ("branch") canonicalization
 // ============================================================
 
-const outletKey = (raw) => cleanText(raw).toLowerCase();
+// Matching key for an outlet name: lower-cased with every space and
+// punctuation mark dropped, so "Rustic CS", "Rustic-Cs", "RusticCS" and
+// "Rustic C.S." are all one branch. A plain case/whitespace key let an
+// import sheet's "Rustic-Cs" auto-create a second outlet next to the real
+// "Rustic CS" (IndWell, 14 Sep 2026). Only the key ignores punctuation; the
+// outlet keeps the spelling that already exists in the outlets table.
+const outletKey = (raw) => cleanText(raw).toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
 
 /**
- * Pure canonicalization for outlet/branch names — same case/whitespace
- * problem as departments (e.g. "OTH" vs "Oth", "Sutra VS" vs "Sutra Vs"),
+ * Pure canonicalization for outlet/branch names — same case/whitespace/
+ * punctuation problem as departments (e.g. "OTH" vs "Oth", "Sutra VS" vs
+ * "Sutra Vs", "Rustic CS" vs "Rustic-Cs"),
  * but outlets are admin-managed physical locations rather than
  * auto-created-on-typo text, so unlike departments this *does* prefer
  * whatever spelling already exists in the outlets table (a location code

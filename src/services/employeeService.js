@@ -192,6 +192,26 @@ export async function listActiveEmployees(tenantId) {
   return { data: data || [], error };
 }
 
+/** Profiles by id (any status), `cols` selected, 200 ids per request. */
+async function fetchProfilesByIds(tenantId, ids, cols) {
+  const out = [];
+  for (let i = 0; i < (ids || []).length; i += 200) {
+    const { data, error } = await supabase.from('profiles').select(cols)
+      .eq('tenant_id', tenantId).in('id', ids.slice(i, i + 200));
+    if (error) return { data: [], error };
+    out.push(...(data || []));
+  }
+  return { data: out, error: null };
+}
+
+/**
+ * Leavers' full rows for the Master Report's Employee Details sheet — the
+ * same columns as listActiveEmployees, plus their status.
+ */
+export async function listEmployeesByIds(tenantId, ids) {
+  return fetchProfilesByIds(tenantId, ids, `${EMPLOYEE_ADMIN_COLUMNS}, status`);
+}
+
 /**
  * Inactive staff whose last day is on or after `since` (YYYY-MM-DD), each
  * with `exit_date` = that last day and `inactive: true`. The last day is the
@@ -264,11 +284,13 @@ export async function listPayrollEmployees(tenantId, monthStart) {
  * father_name comes from employee_payroll_settings, which RLS hides from
  * HR Support (it simply comes back empty).
  */
-export async function fetchEmployeeMasterExtras(tenantId) {
-  const [profRes, detRes, setRes] = await Promise.all([
+export async function fetchEmployeeMasterExtras(tenantId, extraIds = []) {
+  // Bank / UAN read fresh here too: an employee may have just verified them.
+  const cols = 'id, email, phone, date_of_birth, pan, aadhar, esic_number, passport_number, hod_id, manager_display_name, hod_display_name, weekly_holiday, shift_id, bank_acc, bank_name, ifsc_code, pf_number';
+  const [profRes, detRes, setRes, extraRes] = await Promise.all([
     supabase
       .from('profiles')
-      .select('id, email, phone, date_of_birth, pan, aadhar, esic_number, passport_number, hod_id, manager_display_name, hod_display_name, weekly_holiday, shift_id')
+      .select(cols)
       .eq('tenant_id', tenantId)
       .eq('status', 'Active')
       .in('role', STAFF_ROLES),
@@ -280,22 +302,23 @@ export async function fetchEmployeeMasterExtras(tenantId) {
       .from('employee_payroll_settings')
       .select('profile_id, father_name')
       .eq('tenant_id', tenantId),
+    // Leavers (no longer Active) the Employee Details sheet also lists.
+    fetchProfilesByIds(tenantId, extraIds, cols),
   ]);
-  if (profRes.error) return { data: {}, error: profRes.error };
+  if (profRes.error || extraRes.error) return { data: {}, error: profRes.error || extraRes.error };
   const details = Object.fromEntries((detRes.data || []).map((d) => [d.profile_id, d]));
   const fathers = Object.fromEntries((setRes.data || []).map((s) => [s.profile_id, s.father_name]));
-  const data = Object.fromEntries((profRes.data || []).map((p) => [p.id, {
+  const data = Object.fromEntries([...(profRes.data || []), ...extraRes.data].map((p) => [p.id, {
     ...p, details: details[p.id] || {}, father_name: fathers[p.id] || '',
   }]));
   return { data, error: null };
 }
 
-// NOTE: when payload.manager_id changes, this writes profiles.manager_id
-// directly and does NOT touch reporting_relationships (the org-hierarchy
-// source of truth used by src/services/orgHierarchyService.js's
-// set_direct_manager RPC). That means a manager reassigned here can leave
-// reporting_relationships stale relative to it — accepted gap for now; a
-// follow-up should add a sync trigger so either write path stays consistent.
+// A manager change written here (profiles.manager_id) is carried to
+// reporting_relationships by the database (20261113_4: trigger
+// profiles_manager_link_sync), so the Org Structure chart, this form and the
+// approval chain always agree. The database also refuses a loop (A reports
+// to B who reports to A) — the error comes back from this call.
 export async function updateEmployee(id, payload) {
   const { error } = await supabase.from('profiles').update(payload).eq('id', id);
   return { error };

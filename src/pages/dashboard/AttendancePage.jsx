@@ -15,7 +15,7 @@ import { fetchHolidaysInRange } from '@/services/holidayService';
 import {
   todayStr, dateStr, fmtTime12, fmtDuration, getInitials, getAvatarColor, fullName, scopedToOutlet, isTenantWeeklyOff,
   holidayForEmployee, isBeforeJoining, isShortDay, MONTHLY_LATE_HIGHLIGHT_LIMIT, isRaniwalaTenant, toTitleCase, isFullPaidDayStatus,
-  comparePunches, fmtPunchTime12, earlyLateKindLabel,
+  comparePunches, fmtPunchTime12, earlyLateKindLabel, isManagementLogin,
 } from '@/lib/helpers';
 
 // The day's earliest punch counts as Clock In — used only by the Late
@@ -113,7 +113,7 @@ export default function AttendancePage() {
   useEffect(() => {
     if (tab !== 'late' || !tenant) return;
     listActiveEmployees(tenant.id).then(({ data }) => {
-      setLcEmployees(scopedToOutlet(data || [], outletProfileIds, 'id'));
+      setLcEmployees(scopedToOutlet(data || [], outletProfileIds, 'id').filter((e) => !isManagementLogin(e)));
     });
   }, [tab, tenant, outletProfileIds]);
 
@@ -275,8 +275,9 @@ export default function AttendancePage() {
       listLeaversSince(tenant.id, `${teamDate.slice(0, 7)}-01`),
       fetchHolidaysInRange(tenant.id, teamDate, teamDate),
     ]);
-    const emps = scopedToOutlet(allEmps, outletProfileIds, 'id');
-    let leavers = scopedToOutlet(leaversRes.data.filter((e) => e.exit_date <= monthEnd), outletProfileIds, 'id');
+    // Management (owners') logins have no attendance: never listed here.
+    const emps = scopedToOutlet(allEmps, outletProfileIds, 'id').filter((e) => !isManagementLogin(e));
+    let leavers = scopedToOutlet(leaversRes.data.filter((e) => e.exit_date <= monthEnd && !isManagementLogin(e)), outletProfileIds, 'id');
     setEmployees(emps);
     // Outlet -> Division -> Department cascade: divisions are scoped to the
     // currently-selected outlet, and departments further narrow to whichever
@@ -361,7 +362,7 @@ export default function AttendancePage() {
       const offDay = isTenantWeeklyOff(new Date(teamDate), tenant, outletById[emp.outlet_id], emp);
       // Shift picked from the day's first punch, for companies on that rule.
       const dayShift = rec?.day_shift ? `${fmtTime12(rec.day_shift.start_time)} – ${fmtTime12(rec.day_shift.end_time)}` : null;
-      return { ...emp, offDay, clockInT, clockOutT, hours, rawHours, status, badgeCls, extraPunches, punchTimes, clockInSource, clockOutSource, inLoc, outLoc, outOfGeofence: rec?.out_of_geofence || false, compOffCredit: Number(rec?.comp_off_credit) || 0, dayShift, dayShiftName: rec?.day_shift?.name || '', elGraced: !!rec?.early_late_graced, elKind: rec?.early_late_kind || null };
+      return { ...emp, offDay, clockInT, clockOutT, hours, rawHours, status, badgeCls, extraPunches, punchTimes, clockInSource, clockOutSource, inLoc, outLoc, outOfGeofence: rec?.out_of_geofence || false, compOffCredit: Number(rec?.comp_off_credit) || 0, halfLeave: !!rec?.half_leave_work, afterShift: Number(rec?.after_shift_hours) || 0, dayShift, dayShiftName: rec?.day_shift?.name || '', elGraced: !!rec?.early_late_graced, elKind: rec?.early_late_kind || null };
     });
 
     setTeamData(rows.filter((r) => !r.inactive));
@@ -665,7 +666,7 @@ export default function AttendancePage() {
                         <td style={isShort ? { color: 'var(--danger)', fontWeight: 700 } : undefined} title={isShort ? 'Worked less than 8 hr 30 min' : undefined}>
                           {r.hours}{isShort && <i className="fas fa-triangle-exclamation" style={{ marginLeft: 6 }} />}
                         </td>
-                        {raniwala && <td><ExtraHoursCell totalHours={r.rawHours} overtime={r.overtime_applicable} compOffCredit={r.compOffCredit} offDay={r.offDay} /></td>}
+                        {raniwala && <td><ExtraHoursCell totalHours={r.rawHours} overtime={r.overtime_applicable} compOffCredit={r.compOffCredit} offDay={r.offDay} halfLeave={r.halfLeave} afterShift={r.afterShift} /></td>}
                         <td>
                           <span className={`badge ${r.badgeCls}`}>{r.status}</span>
                           {r.outOfGeofence && (

@@ -179,7 +179,10 @@ export default function RaniwalaRetentionPanel({ tenant, month, year, rows, proc
   items.forEach((it) => { if (it.review) groups[it.review.group].push(it); });
   const takenTotal = groups.taken.reduce((s, it) => s + ((slipRet ? slipRet[it.row.emp.id] : it.row.pay.retention.amount) || 0), 0);
 
-  const current = tab ?? (groups.needs.length ? 'needs' : 'taken');
+  // Opens on who still needs retention only (HR, 26 Nov 2026): employees with
+  // a rate filled are saved and taken every month until probation ends, so
+  // they are listed only when the Taken tab is opened.
+  const current = tab ?? 'needs';
   // A row edited in this tab stays listed (with its new status) until the tab changes.
   const list = items
     .filter((it) => it.review?.group === current || touched.has(it.row.emp.id))
@@ -192,7 +195,7 @@ export default function RaniwalaRetentionPanel({ tenant, month, year, rows, proc
   const monthText = monthLabel(month, year);
 
   const tabs = [
-    ['needs', `Needs retention (${groups.needs.length})`],
+    ['needs', `Needs retention · ${monthText} joiners (${groups.needs.length})`],
     ['taken', `Taken (${groups.taken.length}${takenTotal ? ` · ${fmt(takenTotal)}` : ''})`],
     ['ended', `Ended (${groups.ended.length})`],
   ];
@@ -245,7 +248,9 @@ export default function RaniwalaRetentionPanel({ tenant, month, year, rows, proc
               <tbody>
                 {list.length === 0 && (
                   <tr><td colSpan={8} style={{ textAlign: 'center', padding: 24, ...muted }}>
-                    {current === 'needs' ? `Nobody is missing retention for ${monthText}.` : current === 'taken' ? `No retention is taken in ${monthText}.` : 'No retention has ended.'}
+                    {current === 'needs'
+                      ? <>Every {monthText} joiner has retention filled.{groups.taken.length > 0 && ` ${groups.taken.length} employee${groups.taken.length === 1 ? '' : 's'} with retention filled are under Taken — it is taken every month until their probation ends.`}</>
+                      :current === 'taken' ? `No retention is taken in ${monthText}.` : 'No retention has ended.'}
                   </td></tr>
                 )}
                 {list.map((it) => (

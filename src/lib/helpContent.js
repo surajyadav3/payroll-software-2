@@ -235,6 +235,12 @@ export const HELP_TOPICS = [
 
   // ── For managers ────────────────────────────────────────────────────────
   {
+    id: 'ats-screening', category: 'For managers', roles: MANAGERS, featureKey: 'ats_screening',
+    q: 'How do I shortlist candidates from a pile of resumes?',
+    a: 'Open Recruitment → Resume Screening and pick the job. Set its Screening Criteria (must-have skills, experience, education, location) — "Fill from job description" gives you a start. Every candidate\'s resume is read and scored out of 100, best match first; open Report to see which skills were found and why. Tick the ones you want and press Shortlist, or Reject with a reason. Upload Resumes adds many CVs at once (a job-portal download, for example) and screens them straight away. Scanned resumes show "Can\'t read" — check those by hand.',
+    link: '/resume-screening',
+  },
+  {
     id: 'approve-requests', category: 'For managers', roles: MANAGERS,
     q: 'How do I approve my team\'s leave and other requests?',
     a: 'Open Requests in the sidebar (Leave Requests, Regularize Attendance, WFH Requests and so on). Each request shows the employee, dates and reason — Approve or Reject it. You are notified whenever someone in your team submits a new request.',

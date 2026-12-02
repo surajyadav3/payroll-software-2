@@ -5,7 +5,12 @@
 // Rules:
 //   - Rows are matched by EMP CODE (unique per Raniwala employee), never by
 //     name; a name in the sheet that does not match the system is flagged.
-//   - A blank cell changes nothing (an import never wipes data).
+//   - A blank cell changes nothing (an import never wipes data); a
+//     placeholder ('-', 'NA', 'nil', 'NOT FILLED' …) counts as blank, so it
+//     is never written into the system (user, 23 Nov 2026).
+//   - PF / ESIC Enabled (Yes / No): HR's decision, saved from a month on and
+//     carried on to later months (statutory, 20261123_2). The sheet wins over
+//     the compulsory rule (user, 23 Nov 2026).
 //   - Only columns that mean one stored value are imported (IMPORT_FIELDS);
 //     report figures (days, totals, balances …) and fields with their own
 //     flow (login email / phone, outlet, manager, leave balances) are listed
@@ -25,7 +30,9 @@ const NAME_HEADERS = ['employeename', 'name'];
 /**
  * Importable columns. target: profile (profiles row), details
  * (profile_details — update only), settings (employee_payroll_settings),
- * salary (set_employee_salary for a salary-private tenant, else profiles.ctc).
+ * salary (set_employee_salary for a salary-private tenant, else profiles.ctc),
+ * statutory (PF / ESIC on or off: Raniwala's pf_switches / esic_switches from
+ * a month on, other tenants' profiles.pf_enabled / esic_enabled).
  * payroll = hidden from HR Support; risky = applied only when HR ticks it.
  */
 export const IMPORT_FIELDS = [
@@ -45,12 +52,15 @@ export const IMPORT_FIELDS = [
   { key: 'aadhar', label: 'Aadhaar', headers: ['aadhaar', 'aadhar', 'aadhaarno', 'aadharno'], target: 'profile', column: 'aadhar', type: 'aadhaar' },
   { key: 'bankName', label: 'Bank Name', headers: ['bankname'], target: 'profile', column: 'bank_name', type: 'upper', payroll: true },
   { key: 'bankAcc', label: 'Bank A/c No.', headers: ['bankacno', 'bankaccountno', 'bankaccountnumber', 'accountno', 'acno'], target: 'profile', column: 'bank_acc', type: 'account', payroll: true },
-  { key: 'ifsc', label: 'IFSC', headers: ['ifsc', 'ifsccode'], target: 'profile', column: 'ifsc_code', type: 'ifsc', payroll: true },
+  // HR Support fills IFSC codes too (user, 29 Nov 2026); the account no. stays payroll-only.
+  { key: 'ifsc', label: 'IFSC', headers: ['ifsc', 'ifsccode'], target: 'profile', column: 'ifsc_code', type: 'ifsc' },
   { key: 'gross', label: 'Monthly Gross', headers: ['monthlygross', 'gross', 'grosssalary'], target: 'salary', column: 'gross', type: 'money', payroll: true, salaryPrivateOnly: true },
   { key: 'salaryCtc', label: 'CTC', headers: ['ctc', 'monthlyctc'], target: 'salary', column: 'ctc', type: 'money', payroll: true },
   { key: 'actualGross', label: 'Actual Gross', headers: ['actualgross'], target: 'salary', column: 'actual_gross', type: 'money', payroll: true, salaryPrivateOnly: true },
   { key: 'pfNumber', label: 'PF / UAN No.', headers: ['pfuanno', 'uanno', 'uan', 'pfno'], target: 'profile', column: 'pf_number', type: 'code', payroll: true },
   { key: 'esicNumber', label: 'ESIC No.', headers: ['esicno', 'esicnumber'], target: 'profile', column: 'esic_number', type: 'code', payroll: true },
+  { key: 'pfOn', label: 'PF Enabled', headers: ['pfenabled', 'pfeligible', 'pfapplicable', 'pfeligibility'], target: 'statutory', column: 'pf', type: 'yesno', payroll: true },
+  { key: 'esicOn', label: 'ESIC Enabled', headers: ['esicenabled', 'esiceligible', 'esicapplicable', 'esiceligibility'], target: 'statutory', column: 'esic', type: 'yesno', payroll: true },
   { key: 'otApplicable', label: 'OT Applicable', headers: ['otapplicable'], target: 'profile', column: 'overtime_applicable', type: 'yesno' },
   { key: 'compOffEligible', label: 'Comp Off Eligible', headers: ['compoffeligible'], target: 'profile', column: 'comp_off_eligible', type: 'yesno' },
   { key: 'probationMonths', label: 'Probation (Months)', headers: ['probationmonths', 'probation'], target: 'profile', column: 'probation_months', type: 'int' },
@@ -62,6 +72,9 @@ export const IMPORT_FIELDS = [
 // Columns HR may expect to import that have their own screen.
 const NOT_HERE = {
   email: 'login email — change it on the Employees page',
+  employeestatus: 'leavers are set on the Offboarding page',
+  exitdate: 'set on the Offboarding page',
+  lastworkingday: 'set on the Offboarding page',
   phone: 'login phone — change it on the Employees page',
   manager: 'set on the Employees page / Org chart',
   hod: 'set on the Employees page / Org chart',
@@ -77,7 +90,14 @@ const NOT_HERE = {
   currentaddress: 'address — the employee fills it in My Profile',
   permanentaddress: 'address — the employee fills it in My Profile',
   emergencycontact: 'the employee fills it in My Profile',
+  pfbasis: 'why PF is on or off — change PF Enabled (Yes / No) instead',
+  esicbasis: 'why ESIC is on or off — change ESIC Enabled (Yes / No) instead',
+  pfamount: 'worked out from the gross — change PF Enabled (Yes / No) instead',
+  esicamount: 'worked out from the gross — change ESIC Enabled (Yes / No) instead',
 };
+
+// Cells that mean "nothing here": never written into the system.
+const PLACEHOLDERS = new Set(['-', '--', '—', '–', 'na', 'n/a', 'nil', 'null', 'notfilled', 'not filled', 'notapplicable', 'not applicable']);
 
 // Sheets that show the past or one month's figures (salary that month, an
 // increment's old salary …), not the employee's current details: importing
@@ -121,6 +141,7 @@ const toTitle = (s) => s.toLowerCase().replace(/\b[a-z]/g, (c) => c.toUpperCase(
 export function parseValue(type, raw) {
   if (raw == null || (typeof raw === 'string' && !raw.trim())) return null;
   const s = String(raw instanceof Date ? '' : raw).trim().replace(/\s+/g, ' ');
+  if (PLACEHOLDERS.has(s.toLowerCase())) return null;
   switch (type) {
     case 'text': return { value: s };
     case 'upper': return { value: s.toUpperCase() };
@@ -181,8 +202,7 @@ export function parseValue(type, raw) {
     }
     case 'retention': {
       const t = s.toLowerCase().replace(/\s/g, '');
-      if (t === 'notfilled') return null;
-      if (['none', 'no', '0', '0%', 'nil', '-'].includes(t)) return { value: 0 };
+      if (['none', 'no', '0', '0%'].includes(t)) return { value: 0 };
       const n = Number(t.replace('%', ''));
       // A % cell reads back as 0.05 / 0.1.
       const pct = n > 0 && n < 1 ? Math.round(n * 100) : n;
@@ -220,9 +240,13 @@ export function readSheets(sheets) {
     });
     out.push({ name, fields: cols.map((c) => c.field.label), ignored, skipped: cols.length ? null : 'no column that can be imported' });
     if (!cols.length) return;
+    // Employee Details lists leavers too (Employee Status Left / Inactive):
+    // they are no longer on the roster, so their rows are not imported.
+    const statusCol = header.indexOf('employeestatus');
     rows.slice(headerAt + 1).forEach((r, idx) => {
       const code = String(r?.[codeCol] ?? '').trim().toUpperCase();
       if (!code) return;
+      if (statusCol >= 0 && /^(left|inactive)/i.test(String(r?.[statusCol] ?? '').trim())) return;
       const rec = (records[code] ||= { code, names: new Set(), values: {} });
       if (nameCol != null && r[nameCol]) rec.names.add(String(r[nameCol]).trim());
       cols.forEach(({ field, i }) => {
@@ -256,7 +280,7 @@ export function addMonthsYmd(date, months) {
  * What the import would change.
  *   employees  [{ id, employee_id, essl_employee_code, first_name, …, join_date }]
  *   current    { [id]: { [fieldKey]: value } } — the stored values, plus
- *              `_hasDetails` (a profile_details row exists)
+ *              `_hasDetails` (a profile_details row exists; HR saves either way)
  *   opts       { salaryPrivate, payroll (may see payroll fields),
  *                defaultProbationMonths (Raniwala: 0 on record = this many) }
  * Returns { rows: [{ emp, sheetName, nameMismatch, items: [{ field, from, to, risky, derived }],
@@ -316,10 +340,6 @@ export function planImport({ records, employees, current, opts = {} }) {
         errors.push(`Probation ${to} months: at least ${stdProbation} months (more to extend it) — not changed`);
         return;
       }
-      if (f.target === 'details' && !cur._hasDetails) {
-        errors.push(`${f.label}: the employee has not opened My Profile yet, so HR cannot fill it — not changed`);
-        return;
-      }
       items.push({ field: f, from: curOf(f.key) ?? null, to, risky: f.risky || null });
     });
 
@@ -355,11 +375,12 @@ export function planImport({ records, employees, current, opts = {} }) {
 
 /**
  * The writes for one employee's chosen items:
- *   { profile: {col: v}, details: {col: v}, settings: {col: v}, salary: { gross, ctc, actualGross } }
+ *   { profile: {col: v}, details: {col: v}, settings: {col: v}, salary: { gross, ctc, actualGross },
+ *     statutory: { pf?: bool, esic?: bool } }
  * `salaryPrivate` false → a CTC goes on the profile.
  */
 export function writesFor(items, { salaryPrivate }) {
-  const w = { profile: {}, details: {}, settings: {}, salary: {} };
+  const w = { profile: {}, details: {}, settings: {}, salary: {}, statutory: {} };
   items.forEach(({ field, to }) => {
     if (field.target === 'salary') {
       if (!salaryPrivate) { w.profile.ctc = to; return; }

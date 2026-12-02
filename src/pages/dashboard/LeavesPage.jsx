@@ -6,16 +6,22 @@ import StatCard from '@/components/StatCard';
 import { showToast } from '@/components/Toast';
 import BulkApproveBar, { BulkHeadCell, BulkRowCell } from '@/components/BulkApproveBar';
 import LeaveWorkedDaysCard from '@/components/LeaveWorkedDaysCard';
+import EditApprovedLeaveModal from '@/components/EditApprovedLeaveModal';
+import ReopenRejectedLeaveModal from '@/components/ReopenRejectedLeaveModal';
+import EditCancelledLeaveModal from '@/components/EditCancelledLeaveModal';
+import HrApplyLeaveModal from '@/components/HrApplyLeaveModal';
 import { useBulkApproval } from '@/hooks/useBulkApproval';
 import { useAuth } from '@/context/AuthContext';
 import { useRequestOutletScope } from '@/context/OutletViewContext';
 import {
   listAllLeaveRequests, updateLeaveStatus, decideLeaveStage, myLeaveStage,
 } from '@/services/leaveService';
-import { fmt, fullName, getInitials, getAvatarColor, scopedToOutlet, isRaniwalaTenant, matchesSearch } from '@/lib/helpers';
+import { fmt, fullName, getInitials, getAvatarColor, scopedToOutlet, isRaniwalaTenant, matchesSearch, isViewOnlyReviewer } from '@/lib/helpers';
 import { requestHalfDayLabel, daysText } from '@/lib/halfDayLeave';
+import { leaveTypeParts, leaveTypeLabel, UNPAID_LEAVE_LABEL } from '@/lib/paidDays';
 
-const STATUS_FILTERS = ['Pending', 'Approved', 'Rejected', 'All'];
+// Cancelled = HR cancelled an approved leave and gave the balance back (20261113_1).
+const STATUS_FILTERS = ['Pending', 'Approved', 'Rejected', 'Cancelled', 'All'];
 
 const TYPE_BADGES = ['badge-info', 'badge-purple', 'badge-teal', 'badge-warning', 'badge-pink', 'badge-secondary'];
 function typeBadgeClass(name) {
@@ -86,8 +92,16 @@ export default function LeavesPage() {
   const [deptFilter, setDeptFilter] = useState('');
   const [search, setSearch] = useState('');
   const [acting, setActing] = useState(null); // id of the request currently being approved/rejected
+  const [editing, setEditing] = useState(null); // approved request HR is cancelling / changing
+  const [reopening, setReopening] = useState(null); // rejected request HR is sending back to Pending
+  const [restoring, setRestoring] = useState(null); // cancelled request HR is approving / rejecting (20261128_5)
+  const [applying, setApplying] = useState(false); // HR filing Own Marriage / Misfortune Leave for someone (20261128_2)
 
   const isManager = profile?.role === 'manager';
+  // Management reviews every leave but never decides one (HR has the final call).
+  const viewOnly = isViewOnlyReviewer(profile);
+  // HR may cancel (balance back) or change an approved leave.
+  const canEditApproved = profile?.role === 'admin' || profile?.role === 'superadmin';
   const raniwala  = isRaniwalaTenant(tenant);
   // A Raniwala multi-stage row (manager_status is only ever set by the DB
   // trigger for those tenants/rows) — every other row, tenant or not, keeps
@@ -162,7 +176,7 @@ export default function LeavesPage() {
     && matchesSearch(search, fullName(r.profile), r.profile?.employee_id, r.profile?.department, r.profile?.designation)
   );
   // Same gate as the per-row buttons below.
-  const canDecide = (req) => (isDualApproval(req)
+  const canDecide = (req) => !viewOnly && (isDualApproval(req)
     ? !!myLeaveStage(req, profile)
     : req.status === 'Pending' && (!isManager || req.required_approver_role === 'manager'));
 
@@ -211,7 +225,7 @@ export default function LeavesPage() {
         Employee: fullName(req.profile),
         Department: req.profile?.department || '',
         Designation: req.profile?.designation || '',
-        'Leave Type': half ? `${req.leave_type} (${half})` : req.leave_type,
+        'Leave Type': half ? `${leaveTypeLabel(req)} (${half})` : leaveTypeLabel(req),
         From: fmt.date(req.start_date),
         To: fmt.date(req.end_date),
         Days: half ? 0.5 : diffDays(req.start_date, req.end_date),
@@ -241,7 +255,7 @@ export default function LeavesPage() {
     <>
       <Header
         title="Leave Management"
-        breadcrumb={isManager ? "Review and approve your team's leave requests" : 'Review and approve employee leave requests'}
+        breadcrumb={viewOnly ? 'Every leave request in the company — view only, HR approves' : isManager ? "Review and approve your team's leave requests" : 'Review and approve employee leave requests'}
       />
 
       <div className="page-content">
@@ -287,7 +301,7 @@ export default function LeavesPage() {
                   {departments.map((d) => <option key={d}>{d}</option>)}
                 </select>
               )}
-              {raniwala && (
+              {raniwala && !viewOnly && (
                 <button
                   className={`btn btn-sm ${stageFilter === 'mine' ? 'btn-primary' : 'btn-outline'}`}
                   onClick={() => setStageFilter(stageFilter === 'mine' ? '' : 'mine')}
@@ -324,6 +338,16 @@ export default function LeavesPage() {
                   <i className="fas fa-file-excel" style={{ marginRight: 6 }} />Export
                 </button>
               )}
+              {canEditApproved && raniwala && (
+                <button
+                  className="btn btn-sm btn-primary"
+                  onClick={() => setApplying(true)}
+                  style={{ marginLeft: 8 }}
+                  title="Own Marriage Leave or Misfortune Leave for an employee: approved at once, fully paid, no Earned Leave used"
+                >
+                  <i className="fas fa-plus" style={{ marginRight: 6 }} />Apply for Employee
+                </button>
+              )}
             </div>
           </div>
 
@@ -358,7 +382,7 @@ export default function LeavesPage() {
                   const days = diffDays(req.start_date, req.end_date);
                   const half = requestHalfDayLabel(req);
                   const dual = isDualApproval(req);
-                  const mine = dual ? myLeaveStage(req, profile) : null;
+                  const mine = dual && !viewOnly ? myLeaveStage(req, profile) : null;
                   // Over-5-day leave applied < 15 days ahead: still approvable, just flagged.
                   const shortNotice = dual && req.short_notice;
 
@@ -376,7 +400,11 @@ export default function LeavesPage() {
                           </div>
                         </div>
                       </td>
-                      <td><span className={`badge ${typeBadgeClass(req.leave_type)}`}>{req.leave_type}</span></td>
+                      <td>
+                        {leaveTypeParts(req).map((t) => (
+                          <div key={t}><span className={`badge ${t === UNPAID_LEAVE_LABEL ? 'badge-danger' : typeBadgeClass(t)}`}>{t}</span></div>
+                        ))}
+                      </td>
                       <td style={{ fontSize: 12.5 }}>
                         {fmt.date(req.start_date)}
                         {req.start_date !== req.end_date && <><br />– {fmt.date(req.end_date)}</>}
@@ -385,7 +413,7 @@ export default function LeavesPage() {
                       <td>
                         <span style={{ fontWeight: 700 }}>{half ? daysText(0.5) : days}</span>
                         <span style={{ fontSize: 11, color: 'var(--text-muted)' }}> {half ? 'day' : `day${days !== 1 ? 's' : ''}`}</span>
-                        {/* Raniwala Earned Leave beyond the balance: its last days are Loss of Pay (20261011_2). */}
+                        {/* Raniwala Earned Leave beyond the balance: its last days are Loss of Pay (20261115_5). */}
                         {req.unpaid_days > 0 && (
                           <div style={{ fontSize: 11, marginTop: 2 }} title="Earned Leave balance did not cover the last days — those are unpaid (Loss of Pay)">
                             {days - req.unpaid_days > 0 && <span style={{ color: 'var(--success)' }}>{days - req.unpaid_days} paid · </span>}
@@ -405,11 +433,19 @@ export default function LeavesPage() {
                       <td>
                         <span className={`badge ${
                           req.status === 'Approved' ? 'badge-success' :
-                          req.status === 'Rejected' ? 'badge-danger' : 'badge-warning'
+                          req.status === 'Rejected' ? 'badge-danger' :
+                          req.status === 'Cancelled' ? 'badge-secondary' : 'badge-warning'
                         }`}>
                           {req.status}
                         </span>
                         {dual && <StageTrail req={req} />}
+                        {req.hr_changed_at && (
+                          <div style={{ fontSize: 10, color: 'var(--text-muted)', marginTop: 4, maxWidth: 220, whiteSpace: 'normal' }} title={req.hr_change_note || ''}>
+                            <i className="fas fa-pen" style={{ marginRight: 3 }} />
+                            {req.status === 'Cancelled' ? 'Cancelled' : 'Changed'} by HR · {fmt.date(req.hr_changed_at)}
+                            {req.hr_change_note && <> · {req.hr_change_note}</>}
+                          </div>
+                        )}
                       </td>
                       <td>
                         {dual ? (
@@ -432,14 +468,14 @@ export default function LeavesPage() {
                           </>
                         ) : (
                           <>
-                            {req.status === 'Pending' && (!isManager || req.required_approver_role === 'manager') && (
+                            {!viewOnly && req.status === 'Pending' && (!isManager || req.required_approver_role === 'manager') && (
                               <ApproveRejectButtons
                                 disabled={acting === req.id || bulk.busy}
                                 onApprove={() => handleStatusChange(req.id, 'Approved')}
                                 onReject={() => handleStatusChange(req.id, 'Rejected')}
                               />
                             )}
-                            {req.status === 'Pending' && isManager && req.required_approver_role !== 'manager' && (
+                            {req.status === 'Pending' && (isManager || viewOnly) && (viewOnly || req.required_approver_role !== 'manager') && (
                               <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>
                                 Awaiting {req.required_approver_role === 'admin' ? 'HR' : req.required_approver_role}
                               </div>
@@ -456,6 +492,39 @@ export default function LeavesPage() {
                             )}
                           </>
                         )}
+                        {canEditApproved && req.status === 'Approved' && (
+                          <button
+                            className="btn btn-sm btn-outline"
+                            style={{ marginTop: 4 }}
+                            title="Cancel this leave (balance back) or change it, e.g. full day to half day"
+                            disabled={bulk.busy}
+                            onClick={() => setEditing(req)}
+                          >
+                            <i className="fas fa-pen" style={{ marginRight: 4 }} />Edit
+                          </button>
+                        )}
+                        {canEditApproved && req.status === 'Rejected' && (
+                          <button
+                            className="btn btn-sm btn-outline"
+                            style={{ marginTop: 4 }}
+                            title="Open this leave again so it can be approved"
+                            disabled={bulk.busy}
+                            onClick={() => setReopening(req)}
+                          >
+                            <i className="fas fa-rotate-left" style={{ marginRight: 4 }} />Send to Pending
+                          </button>
+                        )}
+                        {canEditApproved && req.status === 'Cancelled' && (
+                          <button
+                            className="btn btn-sm btn-outline"
+                            style={{ marginTop: 4 }}
+                            title="Approve this leave again (same or another type, e.g. Misfortune Leave) or mark it rejected"
+                            disabled={bulk.busy}
+                            onClick={() => setRestoring(req)}
+                          >
+                            <i className="fas fa-pen" style={{ marginRight: 4 }} />Edit
+                          </button>
+                        )}
                       </td>
                     </tr>
                   );
@@ -465,6 +534,30 @@ export default function LeavesPage() {
           </div>
         </div>
       </div>
+
+      <EditApprovedLeaveModal
+        req={editing}
+        tenantId={tenant?.id}
+        onClose={() => setEditing(null)}
+        onDone={() => { setEditing(null); fetchRequests(); }}
+      />
+      <EditCancelledLeaveModal
+        req={restoring}
+        tenantId={tenant?.id}
+        onClose={() => setRestoring(null)}
+        onDone={() => { setRestoring(null); fetchRequests(); }}
+      />
+      <ReopenRejectedLeaveModal
+        req={reopening}
+        onClose={() => setReopening(null)}
+        onDone={() => { setReopening(null); fetchRequests(); }}
+      />
+      <HrApplyLeaveModal
+        show={applying}
+        tenantId={tenant?.id}
+        onClose={() => setApplying(false)}
+        onDone={() => { setApplying(false); setFilter('Approved'); fetchRequests(); }}
+      />
     </>
   );
 }

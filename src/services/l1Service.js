@@ -65,7 +65,7 @@ export async function fetchL1Days(tenantId, memberIds, first, last) {
     return { attendance: [], leaves: [], wfh: [], holidays: [], outlets: [], error: null };
   }
   const [attendance, leaves, wfh, holidays, outlets] = await Promise.all([
-    supabase.from('attendance').select('profile_id, date, status, total_hours, punches(punch_time, punch_type, next_day)')
+    supabase.from('attendance').select('profile_id, date, status, total_hours, half_leave_work, after_shift_hours, punches(punch_time, punch_type, next_day)')
       .in('profile_id', memberIds).gte('date', first).lte('date', last).order('date'),
     supabase.from('leave_requests')
       .select('id, profile_id, leave_type, start_date, end_date, status, half_day, half_day_from, half_day_to')
@@ -74,7 +74,7 @@ export async function fetchL1Days(tenantId, memberIds, first, last) {
     supabase.from('wfh_requests').select('profile_id, from_date, to_date')
       .in('profile_id', memberIds).eq('status', 'Approved').lte('from_date', last).gte('to_date', first),
     supabase.from('holidays').select('date, name, outlet_id').eq('tenant_id', tenantId).gte('date', first).lte('date', last),
-    supabase.from('outlets').select('id, name, weekly_off_days, weekly_off_per_employee, holidays_enabled').eq('tenant_id', tenantId),
+    supabase.from('outlets').select('id, name, weekly_off_days, weekly_off_per_employee, holidays_enabled, min_full_day_hours').eq('tenant_id', tenantId),
   ]);
   return {
     attendance: attendance.data || [],

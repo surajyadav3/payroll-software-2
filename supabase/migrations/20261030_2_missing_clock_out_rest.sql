@@ -17,9 +17,14 @@
 --    (AM / PM slips: 09:28 - 06:15 scored 20.78 h, two got a comp off),
 --    except a real overnight: outlet next-day punch-out (Delhi), overnight
 --    shift, or a tenant on auto shift (IndWell night shifts).
--- 5. Data: the two IndWell double-Clock-In days (2 h+ apart) get the
---    second as Clock Out; those and the Raniwala Oct days of rule 2 are
---    re-scored.
+-- 5. (Removed 15 Nov 2026, before applying: no data change. The October
+--    re-score of the two IndWell double-Clock-In days and the one Raniwala
+--    day of rule 2 is left out, because October pay is already settled from
+--    HR's final sheet. Rules 1-4 apply from now on.)
+--
+-- Applied 15 Nov 2026 (written 30 Oct, dry-run again on the live functions
+-- of 15 Nov: unchanged since, so the bodies below are still those + the
+-- marked 20261030_2 additions).
 -- =============================================================
 
 -- 1.
@@ -782,35 +787,4 @@ CREATE TRIGGER trg_regularize_out_after_in
   BEFORE INSERT OR UPDATE OF clock_in_time, clock_out_time ON public.regularize_requests
   FOR EACH ROW EXECUTE FUNCTION trg_regularize_out_after_in();
 
--- 5. Data.
-CREATE TEMP TABLE _fix_double_in ON COMMIT DROP AS
-SELECT (array_agg(p.id ORDER BY p.punch_time))[2] AS punch_id, a.id AS attendance_id
-FROM attendance a JOIN punches p ON p.attendance_id = a.id
-WHERE a.date < (now() AT TIME ZONE 'Asia/Kolkata')::date
-GROUP BY a.id
-HAVING count(*) = 2
-   AND bool_and(p.punch_type = 'in' AND p.source = 'app' AND p.approval_status = 'approved' AND NOT p.next_day)
-   AND max(p.punch_time)::time - min(p.punch_time)::time >= interval '2 hours';
-
-UPDATE punches SET punch_type = 'out' WHERE id IN (SELECT punch_id FROM _fix_double_in);
-
-CREATE TEMP TABLE _fix_rescore ON COMMIT DROP AS
-SELECT attendance_id FROM _fix_double_in
-UNION
-SELECT a.id
-FROM attendance a JOIN tenants t ON t.id = a.tenant_id
-WHERE t.mark_single_punch_mispunch
-  AND a.date >= DATE '2026-10-01' AND a.date < (now() AT TIME ZONE 'Asia/Kolkata')::date
-  AND a.status IN ('Present','Late','Half Day','Absent','Mispunch')
-  AND (SELECT pu.punch_type FROM punches pu
-       WHERE pu.attendance_id = a.id AND pu.approval_status = 'approved'
-       ORDER BY pu.next_day DESC, pu.punch_time DESC, pu.created_at DESC LIMIT 1) = 'in'
-  AND EXISTS (SELECT 1 FROM punches o
-              WHERE o.attendance_id = a.id AND o.approval_status = 'approved' AND o.punch_type = 'out'
-                AND NOT o.next_day
-                AND EXISTS (SELECT 1 FROM punches i
-                            WHERE i.attendance_id = a.id AND i.approval_status = 'approved'
-                              AND i.punch_type = 'in' AND NOT i.next_day AND i.punch_time < o.punch_time));
-
--- No-op update: recompute_attendance_from_punches re-scores the day.
-UPDATE attendance SET total_hours = total_hours WHERE id IN (SELECT attendance_id FROM _fix_rescore);
+-- 5. No data change (see header).

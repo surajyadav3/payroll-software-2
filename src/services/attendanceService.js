@@ -322,7 +322,8 @@ export async function fetchTeamAttendance(tenantId, date) {
 }
 
 export async function fetchTodayAttendanceSummary(tenantId, date, outletProfileIds = null) {
-  let profilesQuery = supabase.from('profiles').select('id').eq('tenant_id', tenantId).eq('status', 'Active');
+  // Management (owners') logins have no attendance: not counted as Absent.
+  let profilesQuery = supabase.from('profiles').select('id').eq('tenant_id', tenantId).eq('status', 'Active').neq('role', 'management');
   if (outletProfileIds) profilesQuery = profilesQuery.in('id', [...outletProfileIds]);
 
   const [profilesRes, attendanceRes] = await Promise.all([
@@ -460,7 +461,7 @@ export async function fetchTenantAttendanceInRange(tenantId, startDate, endDate)
   for (let page = 0; ; page++) {
     const { data, error } = await supabase
       .from('attendance')
-      .select('profile_id, status, date, total_hours')
+      .select('profile_id, status, date, total_hours, half_leave_work, after_shift_hours')
       .eq('tenant_id', tenantId)
       .gte('date', startDate)
       .lte('date', endDate)
@@ -486,7 +487,7 @@ export async function fetchAttendanceRangeWithPunches(tenantId, fromDate, toDate
   for (let page = 0; ; page++) {
     const { data, error } = await supabase
       .from('attendance')
-      .select('profile_id, date, status, total_hours, comp_off_credit, comp_off_granted, punches(punch_time, punch_type, next_day)')
+      .select('profile_id, date, status, total_hours, comp_off_credit, comp_off_granted, half_leave_work, after_shift_hours, punches(punch_time, punch_type, next_day)')
       .eq('tenant_id', tenantId)
       .gte('date', fromDate)
       .lte('date', toDate)
@@ -729,7 +730,7 @@ export async function listRegularizeRequests(tenantId) {
     .from('regularize_requests')
     .select(`
       *,
-      profile:profile_directory!regularize_requests_profile_id_fkey(first_name, middle_name, last_name, department, designation, employee_id),
+      profile:profile_directory!regularize_requests_profile_id_fkey(first_name, middle_name, last_name, department, designation, employee_id, outlet_id),
       reviewer:profile_directory!regularize_requests_reviewed_by_fkey(first_name, middle_name, last_name, role)
     `)
     .eq('tenant_id', tenantId)
@@ -848,8 +849,12 @@ export async function regularizeAttendance(tenantId, {
   clockInTime = null,
   clockOutTime = null,
   reason = '',
-  changedBy
+  changedBy,
+  // Status only: HR marks the day (e.g. Present) without In / Out times.
+  // Existing punches and hours are left as they are; only the status changes.
+  statusOnly = false,
 }) {
+  if (statusOnly) { clockInTime = null; clockOutTime = null; }
   if (!fromDate || !toDate || !employeeIds || employeeIds.length === 0 || !status) {
     throw new Error('Missing required fields: fromDate, toDate, employeeIds, status');
   }
@@ -932,7 +937,8 @@ export async function regularizeAttendance(tenantId, {
         profile_id: empId,
         date: dateStr,
         status: finalStatus,
-        total_hours: hours,
+        // Status only leaves total_hours out so an existing row keeps its hours.
+        ...(statusOnly ? {} : { total_hours: hours }),
         location: 'Office (Regularized)',
       });
       rowMeta.push({
@@ -942,6 +948,7 @@ export async function regularizeAttendance(tenantId, {
         action: existing ? 'update' : 'create',
         oldStatus: existing?.status ?? null,
         oldHours: existing?.total_hours ?? null,
+        newHours: statusOnly ? (existing?.total_hours ?? 0) : hours,
       });
     }
   }
@@ -968,7 +975,7 @@ export async function regularizeAttendance(tenantId, {
 
   const attIds = rowMeta.map((m) => attIdByKey[`${m.empId}_${m.dateStr}`]);
 
-  for (const part of chunks(attIds)) {
+  for (const part of (statusOnly ? [] : chunks(attIds))) {
     const { error: delErr } = await supabase.from('punches').delete().in('attendance_id', part);
     if (delErr) throw delErr;
   }
@@ -994,7 +1001,7 @@ export async function regularizeAttendance(tenantId, {
     old_status: m.oldStatus,
     new_status: m.finalStatus,
     old_hours: m.oldHours,
-    new_hours: hours,
+    new_hours: m.newHours,
     reason: reason,
   }));
 
@@ -1052,6 +1059,16 @@ export async function hrEditAttendanceDay(profileId, date, { status, clockIn = '
   });
   if (error) throw error;
   return data;
+}
+
+// Who changed which attendance day, when, why, and the day before / after
+// (20261130_2). HR + HR Support only (the RPC checks); employees never see it.
+export async function fetchAttendanceChangeHistory(tenantId, from, to, profileId = null) {
+  const { data, error } = await supabase.rpc('get_attendance_change_history', {
+    p_tenant_id: tenantId, p_from: from, p_to: to, p_profile_id: profileId,
+  });
+  if (error) throw error;
+  return data || [];
 }
 
 export async function setEarlyLateGrace(attendanceId, action, { kind = null, reason = '', move = false } = {}) {

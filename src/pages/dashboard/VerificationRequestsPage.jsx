@@ -7,7 +7,7 @@ import { useBulkApproval } from '@/hooks/useBulkApproval';
 import { useAuth } from '@/context/AuthContext';
 import { useRequestOutletScope } from '@/context/OutletViewContext';
 import { listAllVerificationRequests, approveVerificationRequest, rejectVerificationRequest } from '@/services/verificationRequestService';
-import { getInitials, getAvatarColor, fullName, scopedToOutlet, isRaniwalaTenant, fmt } from '@/lib/helpers';
+import { getInitials, getAvatarColor, fullName, scopedToOutlet, isRaniwalaTenant, fmt, isViewOnlyReviewer } from '@/lib/helpers';
 import { exportRequestSheet, fmtExportDateTime } from '@/lib/requestExport';
 
 const FIELD_GROUP_LABEL = { bank: 'Bank Details', pan: 'PAN', aadhar: 'Aadhar', dob: 'Date of Birth' };
@@ -52,6 +52,8 @@ function ValueDiff({ request }) {
 
 export default function VerificationRequestsPage() {
   const { profile, tenant } = useAuth();
+  // Management sees every request but never decides one (HR does).
+  const viewOnly = isViewOnlyReviewer(profile);
   const outletProfileIds = useRequestOutletScope();
 
   const [requests, setRequests] = useState([]);
@@ -110,7 +112,7 @@ export default function VerificationRequestsPage() {
   const bulk = useBulkApproval({
     rows: filtered,
     loading,
-    canAct: (req) => req.status === 'Pending',
+    canAct: (req) => !viewOnly && req.status === 'Pending',
     noun: 'verification request',
     onDone: fetchRequests,
     decide: (req, approve) => (approve ? approveVerificationRequest : rejectVerificationRequest)(req, profile.id),
@@ -270,7 +272,10 @@ export default function VerificationRequestsPage() {
                       </td>
 
                       <td>
-                        {req.status === 'Pending' && (
+                        {req.status === 'Pending' && viewOnly && (
+                          <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>Awaiting HR</span>
+                        )}
+                        {req.status === 'Pending' && !viewOnly && (
                           <div style={{ display: 'flex', gap: 4 }}>
                             <button
                               className="btn btn-sm btn-success"

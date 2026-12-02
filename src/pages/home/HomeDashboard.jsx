@@ -18,6 +18,7 @@ import {
   fetchMyPeople, fetchStatusToday, fetchOutToday,
 } from '@/services/homeService';
 import { fullName, getInitials, getAvatarColor, fmtTime12, isRaniwalaTenant, isHrSupport, dateStr } from '@/lib/helpers';
+import { leaveTypeOn } from '@/lib/paidDays';
 import './HomeDashboard.css';
 
 const RECENT_POLICY_DAYS = 30;
@@ -37,6 +38,8 @@ export default function HomeDashboard() {
   const role = profile?.role || 'employee';
   const isHr = role === 'admin' || role === 'superadmin';
   const leadsPeople = isHr || ['manager', 'hod', 'management'].includes(role);
+  // Management (Raniwala owners) only review the company: no clock-in, no own week.
+  const isManagement = role === 'management';
   const comms = useComms({ tenant, profile, isEnabled });
   const people = useMyPeople({ tenant, profile, enabled: leadsPeople, outletProfileIds: isHr ? outletProfileIds : null });
 
@@ -49,12 +52,12 @@ export default function HomeDashboard() {
 
       <div className="hd-grid">
         <div className="hd-col hd-col-4">
-          {isEnabled('attendance') && <PunchCard profile={profile} tenant={tenant} />}
+          {isEnabled('attendance') && !isManagement && <PunchCard profile={profile} tenant={tenant} />}
           <QuickActions role={role} isHr={isHr} hrSupport={isHrSupport(profile)} isEnabled={isEnabled} raniwala={isRaniwalaTenant(tenant)} />
         </div>
         <div className="hd-col hd-col-8">
-          {isEnabled('attendance') && <MyWeek profile={profile} />}
-          {leadsPeople && <PeopleToday people={people} isHr={isHr} isEnabled={isEnabled} />}
+          {isEnabled('attendance') && !isManagement && <MyWeek profile={profile} />}
+          {leadsPeople && <PeopleToday people={people} isHr={isHr} companyWide={isHr || isManagement} isEnabled={isEnabled} />}
         </div>
       </div>
 
@@ -196,9 +199,9 @@ function Welcome({ profile, tenant, role, isHr, leadsPeople, people, outletProfi
     if (!leaveOn) return;
     let cancelled = false;
     if (leadsPeople) fetchOpenLeaveQueue(tenant.id).then(({ data, error }) => { if (!cancelled) setQueue(error ? null : data); });
-    if (!isHr) countMyPendingRequests(profile.id).then((r) => { if (!cancelled) setMine(r.error ? null : r); });
+    if (!isHr && role !== 'management') countMyPendingRequests(profile.id).then((r) => { if (!cancelled) setMine(r.error ? null : r); });
     return () => { cancelled = true; };
-  }, [tenant, profile, leadsPeople, isHr, leaveOn]);
+  }, [tenant, profile, leadsPeople, isHr, leaveOn, role]);
 
   // HR: every open leave request in the company (or the selected outlet) —
   // HR can decide at any stage. Manager / HOD / Management: only the ones
@@ -213,13 +216,21 @@ function Welcome({ profile, tenant, role, isHr, leadsPeople, people, outletProfi
         hint: atHr > 0 && atHr !== open.length ? `${atHr} at the HR stage` : '',
       };
     }
+    // Management: every open leave in the company (HR decides them).
+    if (role === 'management') {
+      const atHr = queue ? queue.filter((r) => r.current_stage === 'hr').length : 0;
+      return {
+        to: '/manager-leaves', icon: 'fa-inbox', label: 'Leave requests pending in the company', value: queue ? queue.length : '–',
+        hint: atHr > 0 ? `${atHr} with HR` : '',
+      };
+    }
     const waiting = queue && people ? leavesWaitingFor(queue, profile, new Set(people.map((p) => p.id))).length : null;
     return { to: '/manager-leaves', icon: 'fa-inbox', label: 'Team leave waiting for you', value: waiting ?? '–', alert: waiting > 0 };
-  }, [leadsPeople, leaveOn, isHr, queue, people, profile, outletProfileIds]);
+  }, [leadsPeople, leaveOn, isHr, queue, people, profile, outletProfileIds, role]);
 
   // My own requests (not my team's) — pointed at whichever list has them.
   let mineTile = null;
-  if (!isHr && leaveOn) {
+  if (!isHr && role !== 'management' && leaveOn) {
     const reg = regOn && mine ? mine.regularize : 0;
     const parts = mine ? [mine.leave && `${mine.leave} leave`, reg && `${reg} regularize`].filter(Boolean) : [];
     mineTile = {
@@ -312,18 +323,27 @@ function PunchCard({ profile, tenant }) {
 }
 
 function QuickActions({ role, isHr, hrSupport, isEnabled, raniwala }) {
-  const lead = ['manager', 'hod', 'management'].includes(role);
+  const mgmt = role === 'management';
+  const lead = ['manager', 'hod'].includes(role);
+  const own = !isHr && !mgmt; // Management has no own leave / attendance / payslips here
   const all = [
     // Everyone (their own requests)
-    !isHr && { to: '/my-leaves', label: 'Apply leave', icon: 'fa-umbrella-beach', tone: 'aqua', feature: 'leave_requests' },
-    !isHr && { to: '/my-regularize', label: 'Regularize', icon: 'fa-clock-rotate-left', tone: 'iris', feature: 'regularize_attendance' },
-    !isHr && { to: '/my-attendance', label: 'My attendance', icon: 'fa-calendar-check', tone: 'emerald', feature: 'attendance' },
-    !isHr && !lead && { to: '/my-wfh', label: 'Work from home', icon: 'fa-house-laptop', tone: 'sky', feature: 'wfh_requests' },
-    !isHr && !lead && !hrSupport && { to: '/my-payslips', label: 'Payslips', icon: 'fa-file-invoice-dollar', tone: 'amber', feature: 'payslips' },
+    own && { to: '/my-leaves', label: 'Apply leave', icon: 'fa-umbrella-beach', tone: 'aqua', feature: 'leave_requests' },
+    own && { to: '/my-regularize', label: 'Regularize', icon: 'fa-clock-rotate-left', tone: 'iris', feature: 'regularize_attendance' },
+    own && { to: '/my-attendance', label: 'My attendance', icon: 'fa-calendar-check', tone: 'emerald', feature: 'attendance' },
+    own && !lead && { to: '/my-wfh', label: 'Work from home', icon: 'fa-house-laptop', tone: 'sky', feature: 'wfh_requests' },
+    own && !lead && !hrSupport && { to: '/my-payslips', label: 'Payslips', icon: 'fa-file-invoice-dollar', tone: 'amber', feature: 'payslips' },
     // Managers / HODs / Management
     lead && { to: '/manager-leaves', label: 'Approve leave', icon: 'fa-inbox', tone: 'rose', feature: 'leave_requests' },
     lead && { to: '/manager-employees', label: 'My team', icon: 'fa-users', tone: 'amber', feature: 'employees' },
     lead && raniwala && { to: '/manager-punch-approvals', label: 'Punch approvals', icon: 'fa-fingerprint', tone: 'sky', feature: 'attendance' },
+    // Management: review the company
+    mgmt && { to: '/financial-summary', label: 'Financial summary', icon: 'fa-chart-pie', tone: 'amber', feature: 'run_payroll' },
+    mgmt && { to: '/manager-employees', label: 'All employees', icon: 'fa-users', tone: 'iris', feature: 'employees' },
+    mgmt && { to: '/manager-leaves', label: 'Leave requests', icon: 'fa-inbox', tone: 'aqua', feature: 'leave_requests' },
+    mgmt && { to: '/manager-regularize', label: 'Regularize requests', icon: 'fa-clock-rotate-left', tone: 'emerald', feature: 'regularize_attendance' },
+    mgmt && raniwala && { to: '/manager-punch-approvals', label: 'Punch approvals', icon: 'fa-fingerprint', tone: 'sky', feature: 'attendance' },
+    mgmt && { to: '/announcements', label: 'Announcements', icon: 'fa-bullhorn', tone: 'rose', feature: 'announcements' },
     // HR
     isHr && { to: '/employees', label: 'Employees', icon: 'fa-users', tone: 'iris', feature: 'employees' },
     isHr && { to: '/attendance', label: 'Attendance', icon: 'fa-fingerprint', tone: 'emerald', feature: 'attendance' },
@@ -331,7 +351,7 @@ function QuickActions({ role, isHr, hrSupport, isEnabled, raniwala }) {
     isHr && !hrSupport && { to: '/payroll', label: 'Run payroll', icon: 'fa-wallet', tone: 'amber', feature: 'run_payroll' },
     isHr && hrSupport && { to: '/regularize', label: 'Regularize', icon: 'fa-clock-rotate-left', tone: 'amber', feature: 'regularize_attendance' },
     // Everyone
-    { to: '/me', label: 'My profile', icon: 'fa-user', tone: 'violet' },
+    !mgmt && { to: '/me', label: 'My profile', icon: 'fa-user', tone: 'violet' },
   ].filter((a) => a && (!a.feature || isEnabled(a.feature)));
   const actions = all.slice(0, 6);
   if (actions.length % 2) actions.pop(); // keep the 2-column grid even
@@ -410,7 +430,7 @@ function MyWeek({ profile }) {
   );
 }
 
-function PeopleToday({ people, isHr, isEnabled }) {
+function PeopleToday({ people, isHr, companyWide = isHr, isEnabled }) {
   const [state, setState] = useState(null);
   const attOn = isEnabled('attendance');
 
@@ -428,7 +448,7 @@ function PeopleToday({ people, isHr, isEnabled }) {
     return () => { cancelled = true; };
   }, [people, attOn]);
 
-  const title = isHr ? 'Company today' : 'My team today';
+  const title = companyWide ? 'Company today' : 'My team today';
   if (!state) {
     return <Card title={title} subtitle="Loading…"><div className="hd-pad"><Skeleton h={84} /></div></Card>;
   }
@@ -437,7 +457,7 @@ function PeopleToday({ people, isHr, isEnabled }) {
   if (!total) {
     return (
       <Card title={title}>
-        <div className="hd-pad"><div className="hd-note"><i className="fas fa-users" /> {isHr ? 'No active employees yet.' : 'No one reports to you yet.'}</div></div>
+        <div className="hd-pad"><div className="hd-note"><i className="fas fa-users" /> {companyWide ? 'No active employees yet.' : 'No one reports to you yet.'}</div></div>
       </Card>
     );
   }
@@ -457,7 +477,7 @@ function PeopleToday({ people, isHr, isEnabled }) {
 
   const byId = new Map(state.people.map((p) => [p.id, p]));
   const out = [
-    ...state.leave.map((l) => ({ key: `l-${l.id}`, person: byId.get(l.profile_id), tag: l.leave_type || 'Leave', kind: 'leave' })),
+    ...state.leave.map((l) => ({ key: `l-${l.id}`, person: byId.get(l.profile_id), tag: leaveTypeOn(l, dateStr(new Date())) || 'Leave', kind: 'leave' })),
     ...state.wfh.map((w) => ({ key: `w-${w.id}`, person: byId.get(w.profile_id), tag: 'WFH', kind: 'wfh' })),
   ].filter((o) => o.person);
 
@@ -467,7 +487,7 @@ function PeopleToday({ people, isHr, isEnabled }) {
         <Card
           title={title}
           subtitle={`${total} ${total === 1 ? 'person' : 'people'} · ${markedIds.size} marked so far`}
-          action={<SeeAll to={attLink} label={isHr ? 'Open attendance' : 'Open my team'} />}
+          action={<SeeAll to={attLink} label={isHr ? 'Open attendance' : companyWide ? 'Open all employees' : 'Open my team'} />}
         >
           <div className="hd-pad">
             <div className="hd-stat-row">
@@ -494,7 +514,7 @@ function PeopleToday({ people, isHr, isEnabled }) {
       >
         <div className="hd-pad">
           {out.length === 0 ? (
-            <p className="hd-muted">{isHr ? 'Nobody is on leave or working remotely today.' : 'Nobody in your team is on leave or working remotely today.'}</p>
+            <p className="hd-muted">{companyWide ? 'Nobody is on leave or working remotely today.' : 'Nobody in your team is on leave or working remotely today.'}</p>
           ) : (
             <ul className="hd-chips">
               {out.slice(0, OUT_CHIPS).map((o) => (

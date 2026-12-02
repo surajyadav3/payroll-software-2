@@ -10,7 +10,16 @@ const STATUSES = [
   ['Half Day', 'var(--warning)'],
   ['Absent', 'var(--danger)'],
   ['Grace', '#6b7280'],
+  // HR sets any day as a weekly off (20261126_6): for staff whose off day
+  // moves week to week. Paid, never an absence; no punches.
+  ['Weekly Off', '#0ea5e9'],
+  // HR sets any day as a holiday for this employee (20261128_4): paid, no
+  // punches; approved leave on the day is taken off and given back.
+  ['Holiday', '#0d9488'],
 ];
+
+// HR's off days: no punches, no hours (20261126_6, 20261128_4).
+const OFF_STATUSES = ['Weekly Off', 'Holiday'];
 
 const fmtDay = (ds) => new Date(ds + 'T00:00:00').toLocaleDateString('en-IN', { day: 'numeric', month: 'short' });
 
@@ -46,10 +55,37 @@ export default function EditAttendanceDayModal({ show, onClose, employee, date, 
     setUsedOn(null);
   }, [show, rec, currentStatus]);
 
+  const offDay = OFF_STATUSES.includes(status);
+
   const save = async (move = false) => {
     if (!reason.trim()) return showToast('Reason is required', 'error');
+    if (offDay) {
+      setSaving(true);
+      try {
+        const res = await hrEditAttendanceDay(employee.id, date, { status, reason: reason.trim() });
+        const leaves = res?.leave_changes || [];
+        showToast(
+          status === 'Holiday'
+            ? `${fmtDay(date)} set as holiday.${leaves.length ? ` Leave taken off: ${leaves.join('; ')}.` : ''} Employee notified.`
+            : `${fmtDay(date)} set as weekly off. Employee notified.`,
+          'success',
+        );
+        onSaved?.();
+        onClose();
+      } catch (err) {
+        showToast('Failed: ' + err.message, 'error');
+      } finally {
+        setSaving(false);
+      }
+      return;
+    }
     if (status === 'Grace' && !clockIn) return showToast('A graced day needs its Clock In time', 'error');
     if (clockOut && !clockIn) return showToast('Give the Clock In time too', 'error');
+    // Raniwala rule (20261122_1): a finished day with only a Clock In is a Mispunch.
+    const todayIst = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+    if (clockIn && !clockOut && date < todayIst) {
+      return showToast('A day with only a Clock In is a Mispunch. Give the Clock Out time too, or leave both times empty.', 'error');
+    }
     setSaving(true);
     try {
       const res = await hrEditAttendanceDay(employee.id, date, { status, clockIn, clockOut, reason: reason.trim(), kind, move });
@@ -119,6 +155,18 @@ export default function EditAttendanceDayModal({ show, onClose, employee, date, 
             The day is Present and uses this month&apos;s one late arrival / early left grace.
           </div>
         )}
+        {status === 'Weekly Off' && (
+          <div className="form-hint" style={{ marginTop: 6 }}>
+            This day becomes the employee&apos;s weekly off: paid, not counted as absent, and its punches are cleared.
+            Their usual weekly off stays as it is.
+          </div>
+        )}
+        {status === 'Holiday' && (
+          <div className="form-hint" style={{ marginTop: 6 }}>
+            This day becomes a holiday for this employee: paid, not counted as absent, and its punches are cleared.
+            If they have approved leave on it, the day is taken off the leave and its balance given back.
+          </div>
+        )}
       </div>
 
       {status === 'Grace' && (
@@ -132,13 +180,15 @@ export default function EditAttendanceDayModal({ show, onClose, employee, date, 
         </div>
       )}
 
-      <div className="form-row">
-        <div className="form-group"><label className="form-label">Clock In</label><input className="form-input" type="time" value={clockIn} onChange={(e) => setClockIn(e.target.value)} /></div>
-        <div className="form-group"><label className="form-label">Clock Out</label><input className="form-input" type="time" value={clockOut} onChange={(e) => setClockOut(e.target.value)} /></div>
-      </div>
-      <div className="form-hint" style={{ marginTop: -6, marginBottom: 10 }}>
-        Filled from the day&apos;s punches. Saving keeps these times as the day&apos;s punches and HR&apos;s status stands (the device feed won&apos;t change it).
-      </div>
+      {!offDay && (<>
+        <div className="form-row">
+          <div className="form-group"><label className="form-label">Clock In</label><input className="form-input" type="time" value={clockIn} onChange={(e) => setClockIn(e.target.value)} /></div>
+          <div className="form-group"><label className="form-label">Clock Out</label><input className="form-input" type="time" value={clockOut} onChange={(e) => setClockOut(e.target.value)} /></div>
+        </div>
+        <div className="form-hint" style={{ marginTop: -6, marginBottom: 10 }}>
+          Filled from the day&apos;s punches. Saving keeps these times as the day&apos;s punches and HR&apos;s status stands (the device feed won&apos;t change it).
+        </div>
+      </>)}
 
       <div className="form-group">
         <label className="form-label">Reason *</label>

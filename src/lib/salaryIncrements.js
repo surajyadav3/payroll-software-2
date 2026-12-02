@@ -13,7 +13,7 @@
 //   - staff paid on an actual gross are compared on the actual gross (their
 //     monthly gross is the fixed structure figure).
 
-import { withEffectiveDates, istDate } from './salaryAsOf.js';
+import { withEffectiveDates, istDate, salaryAsOf } from './salaryAsOf.js';
 
 const ALWAYS = '0001-01-01';
 // A rupee either way is rounding in HR's sheet, not a salary change.
@@ -210,4 +210,37 @@ export function salaryByMonth(revisions, uptoYm) {
     before = now;
   }
   return rows;
+}
+
+/**
+ * What a Raniwala payslip for month `ymKey` ('YYYY-MM') shows about the
+ * salary (user, 2 Dec 2026: "mention the CTC entered in the employee's
+ * profile, or if someone got an increment, show that"):
+ *
+ *   ctc        the CTC in force for the month (same effective-date rule as
+ *              payroll). A revision saved without a CTC (the 14 Oct move from
+ *              the profile) does not blank it: the last CTC on record up to
+ *              the month, else the CTC filled on the employee now.
+ *   increment  null, or the increment that takes effect in this month:
+ *              { effective, amount (paid gross), fromCtc, toCtc, ctcAmount }.
+ *
+ * Only for the slip: payroll's own figures (PF rule etc.) keep salaryAsOf.
+ */
+export function slipSalaryForMonth(revisions, current, ymKey) {
+  const last = monthEnd(ymKey);
+  const filled = (v) => (Number(v) > 0 ? Number(v) : null);
+  let ctc = filled(salaryAsOf(revisions, current, last)?.ctc);
+  if (ctc == null) {
+    const onRecord = salaryTimeline(revisions).filter((p) => (!p.effective || p.effective <= last) && filled(p.ctc));
+    ctc = onRecord.length ? filled(onRecord[onRecord.length - 1].ctc) : filled(current?.ctc);
+  }
+  const change = (revisions || []).length ? salaryByMonth(revisions, ymKey).find((r) => r.ym === ymKey)?.change : null;
+  const increment = change?.kind === 'increment' ? {
+    effective: change.effective,
+    amount: change.amount,
+    fromCtc: filled(change.from.ctc),
+    toCtc: ctc,
+    ctcAmount: filled(change.from.ctc) && ctc ? ctc - filled(change.from.ctc) : null,
+  } : null;
+  return { ctc, increment };
 }

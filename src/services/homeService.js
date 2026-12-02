@@ -72,7 +72,9 @@ export async function fetchMyPeople(tenantId, profile, outletProfileIds = null) 
     .eq('tenant_id', tenantId)
     .eq('status', 'Active');
   if (error) return { data: [], error };
-  let people = isHr(profile) ? (data || []).filter((p) => p.id !== profile.id) : collectTeam(data || [], profile.id);
+  // HR, and Raniwala Management (20261126_4), look after the whole company.
+  const wide = isHr(profile) || profile.role === 'management';
+  let people = wide ? (data || []).filter((p) => p.id !== profile.id) : collectTeam(data || [], profile.id);
   if (isHr(profile) && outletProfileIds) people = people.filter((p) => outletProfileIds.has(p.id));
   return { data: people, error: null };
 }

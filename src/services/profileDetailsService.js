@@ -41,17 +41,16 @@ export async function upsertProfileDetails(tenantId, profileId, payload) {
 }
 
 /**
- * HR filling an employee's existing profile_details row (Master Report
- * import). RLS lets HR update another employee's row but not create one —
- * the employee's own My Profile creates it. Returns { updated: bool }.
+ * HR filling an employee's personal details (Master Report import) through
+ * hr_save_profile_details (20261123_3): creates the profile_details row when
+ * the employee never opened My Profile, and changes only the keys given —
+ * the employee sees them in My Profile at once. Returns { updated: bool }.
  */
 export async function updateProfileDetailsAsHr(profileId, payload) {
-  const { data, error } = await supabase
-    .from('profile_details')
-    .update(payload)
-    .eq('profile_id', profileId)
-    .select('profile_id');
-  return { updated: !!data?.length, error };
+  const { data, error } = await supabase.rpc('hr_save_profile_details', {
+    p_profile_id: profileId, p_patch: payload,
+  });
+  return { updated: !error && !!data?.profile_id, error };
 }
 
 /** Minimal profile lookup — used to show a reporting manager's name on the Welcome page. */

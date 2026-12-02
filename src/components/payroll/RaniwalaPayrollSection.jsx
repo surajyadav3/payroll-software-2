@@ -5,20 +5,23 @@ import { showToast } from '@/components/Toast';
 import { useOutletView } from '@/context/OutletViewContext';
 import { fmt, getInitials, getAvatarColor, monthLabel, todayStr, scopedToOutlet, fullName } from '@/lib/helpers';
 import {
-  RANIWALA_RULES, RANIWALA_LABELS, calcRaniwalaPay, raniwalaPfMandatory, raniwalaEsicMandatory, probationEndDate, advanceEligibility,
+  RANIWALA_RULES, RANIWALA_LABELS, calcRaniwalaPay, raniwalaPfMandatory, probationEndDate, advanceEligibility,
+  raniwalaPfStatus, pfMonthKey, PF_STATUS_TEXT, raniwalaEsicStatus, ESIC_STATUS_TEXT, statutoryReasonText,
   advanceMonthKey, advanceSkipped, advanceLastMonth,
-  raniwalaSlipDetails, parseBreakdown, fmtYmd, monthEndDate, isRaniwalaFactoryOutlet, factoryOtSeparate,
+  raniwalaSlipDetails, parseBreakdown, fmtYmd, monthEndDate, isRaniwalaFactoryOutlet, factoryOtSeparate, raniwalaShownCtc,
 } from '@/lib/raniwalaPayroll';
 import { savePayrollSettings } from '@/services/payrollSettingsService';
+import { fetchReleasedOt, releaseOt, holdOt } from '@/services/payrollService';
 import { createSalaryAddition, deleteSalaryAddition } from '@/services/salaryAdditionsService';
 import { createAdvance, updateAdvance, setAdvanceSkipMonths } from '@/services/advanceService';
 import RaniwalaStructureGuide from './RaniwalaStructureGuide';
 import RaniwalaPartRun from './RaniwalaPartRun';
 import RaniwalaRetentionPanel, { RetentionPicker } from './RaniwalaRetentionPanel';
+import RaniwalaSalaryReview from './RaniwalaSalaryReview';
 import { buildSalaryWorkbook, downloadWorkbook } from '@/lib/salarySheetExport';
 import {
-  TOTAL_EARNINGS_COL, ADJUSTMENT_COL, CTC_COL, EARNED_CTC_COL, EARNED_GROSS_COL,
-  SHEET_FORMULAS, OT_SHEET_FORMULAS,
+  TOTAL_EARNINGS_COL, ADJUSTMENT_COL, CTC_COL, EARNED_CTC_COL, EARNED_GROSS_COL, ARREAR_PLUS_COL, ARREAR_MINUS_COL,
+  PF_COLS, ESIC_COLS, SHEET_FORMULAS, SHEET_TIES, OT_SHEET_FORMULAS, salarySheetRecord, earnedCtcOf,
 } from '@/lib/raniwalaSheetFormulas';
 
 const muted = { color: 'var(--text-muted)' };
@@ -68,7 +71,7 @@ const slipView = (slip) => ({
 });
 
 /** The month's cost to the company: everything earned plus the employer's PF and ESIC. */
-const ctcOf = (v) => (v.totalEarnings || 0) + (v.d.pfEmployer || 0) + (v.d.esicEmployer || 0);
+const ctcOf = earnedCtcOf;
 
 // Salary sheet column names and formulas: lib/raniwalaSheetFormulas.
 
@@ -78,16 +81,6 @@ const isFactoryOutlet = isRaniwalaFactoryOutlet;
 const isHdfc = ({ bankName, ifsc }) => /hdfc/i.test(bankName || '') || /^HDFC/i.test(ifsc || '');
 
 const arrearRemark = (d) => (d.arrears || []).map((a) => (a.remark ? `${a.name}: ${a.remark}` : a.name)).join('; ');
-
-/** A two-run month's per-part columns for the salary sheet. */
-const partColumns = (d) => Object.fromEntries((d.parts || []).flatMap((p) => [
-  [`${p.label} PAID DAYS`, p.paidDays],
-  [`${p.label} PF (Y/N)`, p.pfOn ? 'Y' : 'N'],
-  [`${p.label} PF EMPLOYEE`, p.pfEmployee],
-  [`${p.label} ESIC EMPLOYEE`, p.esicEmployee],
-  [`${p.label} PF EMPLOYER`, p.pfEmployer],
-  [`${p.label} ESIC EMPLOYER`, p.esicEmployer],
-]));
 
 /**
  * The bank account for the salary sheet: the one on the employee record NOW
@@ -120,68 +113,22 @@ const staleSalaries = (views, empById) => views.flatMap((v) => {
   return [{ id: v.profileId, name: v.name, code: v.d.empCode, slipGross, gross, slipActual, actual }];
 });
 
-/**
- * HR's salary sheet, one line per employee: payroll figures only. `ctc` is
- * the employee's filled CTC for the month (employee_salaries, effective-
- * dated), `bank` the account on the employee record now (sheetBank).
- */
-const registerRow = (v, ctx) => {
-  const row = registerLine(v, ctx);
-  // Factory (from Oct 2026): overtime is on the OT sheet — no OT column here.
-  if (ctx.noOt) delete row.OVERTIME;
-  return row;
-};
-const registerLine = (v, { division, department, outlet, ctc, bank }) => ({
-  'EMP CODE': v.d.empCode || '',
-  'EMPLOYEE NAME': v.name,
-  'DIVISION': division || '',
-  'DEPARTMENT': department || '',
-  'OUTLET': outlet,
-  'BANK NAME': bank.bankName,
-  'BANK ACCOUNT NO': bank.bankAcc,
-  [CTC_COL]: Number(ctc) > 0 ? Number(ctc) : '',
-  'GROSS SALARY': v.d.grossSalary || 0,
-  'ACTUAL GROSS': v.d.actualGross || '',
-  'BASIC (FULL MONTH)': v.d.fullBasic ?? '',
-  'HRA (FULL MONTH)': v.d.fullHra ?? '',
-  [EARNED_CTC_COL]: ctcOf(v),
-  [EARNED_GROSS_COL]: v.d.earnedGross ?? ((v.d.basic || 0) + (v.d.hra || 0)),
-  'MONTH DAYS': v.d.monthDays || 0,
-  'PRESENT DAYS': v.d.presentDays ?? '',
-  'LATE DEDUCTION DAYS': v.d.lateDays || 0,
-  'PAID DAYS': v.d.paidDays || 0,
-  'BASIC': v.d.basic || 0,
-  'HRA': v.d.hra || 0,
-  'OVERTIME': v.d.overtime || 0,
-  'ARREAR / INCENTIVE (+/-)': v.d.arrearNet || 0,
-  'ARREAR REMARK': arrearRemark(v.d),
-  [TOTAL_EARNINGS_COL]: v.totalEarnings || 0,
-  'PF EMPLOYEE': v.d.pfEmployee || 0,
-  'ESIC EMPLOYEE': v.d.esicEmployee || 0,
-  'ADVANCE DEDUCTED': v.d.advanceDeducted || 0,
-  'TDS': v.d.tds || 0,
-  'LATE DEDUCTION': v.d.lateDeduction || 0,
-  [ADJUSTMENT_COL]: v.d.actualGrossDiff || 0,
-  'RETENTION': v.d.retentionAmount || 0,
-  'TOTAL DEDUCTIONS': v.totalDeductions || 0,
-  'NET PAY': v.net || 0,
-  'PF EMPLOYER': v.d.pfEmployer || 0,
-  'ESIC EMPLOYER': v.d.esicEmployer || 0,
-  'ADVANCE OPENING': v.d.advanceOpening || 0,
-  'ADVANCE BALANCE': v.d.advanceBalance || 0,
-  ...partColumns(v.d),
-});
+// HR's salary sheet line: salarySheetRecord (lib/raniwalaSheetFormulas).
 
 // Column order of the salary sheet, in coloured sections (lib/salarySheetExport).
 const SHEET_SECTIONS = [
-  { title: 'EMPLOYEE', color: 'FF1F3864', tint: 'FFD9E1F2', keys: ['EMP CODE', 'EMPLOYEE NAME', 'DIVISION', 'DEPARTMENT', 'OUTLET', 'BANK NAME', 'BANK ACCOUNT NO'] },
+  { title: 'EMPLOYEE', color: 'FF1F3864', tint: 'FFD9E1F2', keys: ['EMP CODE', 'EMPLOYEE NAME', 'DIVISION', 'DEPARTMENT', 'OUTLET', 'BANK NAME', 'BANK ACCOUNT NO', 'IFSC'] },
+  // User, 27 Nov 2026: the days (paid days) right after the bank account no.
+  { title: 'DAYS', color: 'FF595959', tint: 'FFEDEDED', keys: ['MONTH DAYS', 'PRESENT DAYS', 'LATE DEDUCTION DAYS', 'PAID DAYS'] },
   // HR, 30 Oct 2026: all full-month figures together, Basic / HRA right
   // after CTC, gross and actual gross; then the month's earned figures.
   { title: 'SALARY (FULL MONTH)', color: 'FF2F5597', tint: 'FFDDEBF7', keys: [CTC_COL, 'GROSS SALARY', 'ACTUAL GROSS', 'BASIC (FULL MONTH)', 'HRA (FULL MONTH)'] },
   { title: 'EARNED (THIS MONTH)', color: 'FF375623', tint: 'FFE2EFDA', keys: [EARNED_CTC_COL, EARNED_GROSS_COL] },
-  { title: 'DAYS', color: 'FF595959', tint: 'FFEDEDED', keys: ['MONTH DAYS', 'PRESENT DAYS', 'LATE DEDUCTION DAYS', 'PAID DAYS'] },
-  { title: 'EARNINGS (THIS MONTH)', color: 'FF548235', tint: 'FFE2EFDA', keys: ['BASIC', 'HRA', 'OVERTIME', 'ARREAR / INCENTIVE (+/-)', 'ARREAR REMARK', TOTAL_EARNINGS_COL] },
-  { title: 'DEDUCTIONS (THIS MONTH)', color: 'FFC00000', tint: 'FFFCE4E4', keys: ['PF EMPLOYEE', 'ESIC EMPLOYEE', 'ADVANCE DEDUCTED', 'TDS', 'LATE DEDUCTION', ADJUSTMENT_COL, 'RETENTION', 'TOTAL DEDUCTIONS'] },
+  { title: 'EARNINGS (THIS MONTH)', color: 'FF548235', tint: 'FFE2EFDA', keys: ['BASIC', 'HRA', 'OVERTIME', ARREAR_PLUS_COL, 'ARREAR REMARK', TOTAL_EARNINGS_COL] },
+  // User, 26 Nov 2026: PF and ESIC are the main deductions — whether each is
+  // on and why, the UAN / ESIC no. and the wage, right before the amounts.
+  { title: 'PF & ESIC', color: 'FF0070C0', tint: 'FFDEEAF6', keys: [...PF_COLS, ...ESIC_COLS] },
+  { title: 'DEDUCTIONS (THIS MONTH)', color: 'FFC00000', tint: 'FFFCE4E4', keys: ['PF EMPLOYEE', 'ESIC EMPLOYEE', ARREAR_MINUS_COL, 'ADVANCE DEDUCTED', 'TDS', 'LATE DEDUCTION', ADJUSTMENT_COL, 'RETENTION', 'TOTAL DEDUCTIONS'] },
   { title: 'NET PAY', color: 'FF203864', tint: 'FFFFF2CC', keys: ['NET PAY'] },
   { title: 'COMPANY CONTRIBUTION', color: 'FF7030A0', tint: 'FFEADCF4', keys: ['PF EMPLOYER', 'ESIC EMPLOYER'] },
   { title: 'ADVANCE (LOAN)', color: 'FFBF8F00', tint: 'FFFFF2CC', keys: ['ADVANCE OPENING', 'ADVANCE BALANCE'] },
@@ -196,37 +143,49 @@ const SHEET_NOTES = [
   ['OUTLET', 'Outlet the employee works at.'],
   ['BANK NAME', 'Bank the salary is paid into, as on the employee record now (an account the employee updated shows here).'],
   ['BANK ACCOUNT NO', 'Bank account number the salary is paid into, as on the employee record now.'],
-  [CTC_COL, 'The employee\'s monthly CTC in force for this month (an increment effective from this month or earlier counts). Blank = no CTC filled.'],
+  ['IFSC', 'IFSC code of that bank account, as on the employee record now (HR / HR Support fill it on the employee or by Master Report import).'],
+  ['MONTH DAYS', 'Calendar days in the month.'],
+  ['PRESENT DAYS', 'Days actually attended (Present, Late, Travel, Show Visit; Half Day = 0.5), weekly offs worked included.'],
+  ['LATE DEDUCTION DAYS', 'Days HR took off the paid days for late coming.'],
+  ['PAID DAYS', 'Days paid: present days, weekly offs, holidays and paid leave, less the late deduction days.'],
+  [CTC_COL, 'The employee\'s monthly CTC in force for this month (an increment effective from this month or earlier counts). Sept and Oct 2026: an employee with neither PF nor ESIC this month shows the gross salary as CTC. Blank = no CTC filled.'],
   ['GROSS SALARY', `Monthly gross salary in force for this month (an increment effective from this month or earlier counts). Basic/HRA, PF and ESIC are worked out on this. Gross below ₹${R.splitThreshold.toLocaleString('en-IN')} splits ${R.belowSplit.basic}% Basic / ${R.belowSplit.hra}% HRA; ₹${R.splitThreshold.toLocaleString('en-IN')} or more splits ${R.atOrAboveSplit.basic}/${R.atOrAboveSplit.hra}.`],
   ['ACTUAL GROSS', `Only for staff paid a lower fixed amount than the gross. Blank = paid on the gross. The difference for the days paid is the ${ADJUSTMENT_COL} deduction.`],
   ['BASIC (FULL MONTH)', 'Basic for a full month from the gross salary.'],
   ['HRA (FULL MONTH)', 'HRA for a full month from the gross salary.'],
   [EARNED_CTC_COL, `Cost to the company for this month: ${TOTAL_EARNINGS_COL.toLowerCase()} + PF employer + ESIC employer.`],
   [EARNED_GROSS_COL, 'Gross earned this month = gross salary × paid days (before the late deduction) ÷ month days (Basic + HRA earned).'],
-  ['MONTH DAYS', 'Calendar days in the month.'],
-  ['PRESENT DAYS', 'Days actually attended (Present, Late, Travel, Show Visit; Half Day = 0.5), weekly offs worked included.'],
-  ['LATE DEDUCTION DAYS', 'Days HR took off the paid days for late coming.'],
-  ['PAID DAYS', 'Days paid: present days, weekly offs, holidays and paid leave, less the late deduction days.'],
   ['BASIC', 'Basic earned this month = full-month Basic × paid days (before the late deduction) ÷ month days.'],
   ['HRA', 'HRA earned this month = full-month HRA × paid days (before the late deduction) ÷ month days.'],
   ['OVERTIME', 'Overtime pay for approved overtime hours.'],
-  ['ARREAR / INCENTIVE (+/-)', 'One-month entries: arrear, incentive or previous-month dues (+), or a previous-month deduction (−).'],
+  [ARREAR_PLUS_COL, 'One-month entries added to pay: arrear, incentive, previous-month dues.'],
   ['ARREAR REMARK', 'What each arrear / incentive entry is for.'],
-  [TOTAL_EARNINGS_COL, 'Basic + HRA + overtime + arrear / incentive.'],
-  ['PF EMPLOYEE', `${R.pfEmployeeRate}% of the Basic earned, with Basic above ₹${R.pfBasicCeiling.toLocaleString('en-IN')} ignored (₹15,000 under the old rule before 17 Sep 2026). 0 when PF does not apply.`],
-  ['ESIC EMPLOYEE', `${R.esicEmployeeRate}% of the Basic earned, only when the full-month Basic is below ₹${R.esicBasicLimit.toLocaleString('en-IN')} and HR has not switched ESIC off for the employee.`],
+  [TOTAL_EARNINGS_COL, `Basic + HRA + overtime + ${ARREAR_PLUS_COL.toLowerCase()}.`],
+  ['PF (Y/N)', `Y when PF is deducted this month. Compulsory for a full-month Basic of ₹${R.pfBasicCeiling.toLocaleString('en-IN')} or less; above that, on with a UAN or HR's tick; HR's Yes / No from a month on (employee Change Salary or a Master Report import) wins; HR can switch a single month off.`],
+  ['PF REASON', 'Why PF is on or off this month.'],
+  ['UAN', 'PF account number (UAN).'],
+  ['PF WAGE', `The amount PF is worked out on: Basic earned this month, up to ₹${R.pfBasicCeiling.toLocaleString('en-IN')} (₹15,000 under the old rule before 17 Sep 2026). 0 when PF is off.`],
+  ['ESIC (Y/N)', `Y when ESIC is deducted this month: full-month Basic of ₹${R.esicBasicLimit.toLocaleString('en-IN')} or less, unless HR set Yes / No from a month on (employee Change Salary or a Master Report import).`],
+  ['ESIC REASON', 'Why ESIC is on or off this month.'],
+  ['ESIC NO', 'ESIC insurance number.'],
+  ['ESIC WAGE', 'The amount ESIC is worked out on: the whole Basic earned this month. 0 when ESIC is off.'],
+  ['PF EMPLOYEE', `${R.pfEmployeeRate}% of the PF wage. Deducted from the employee.`],
+  ['ESIC EMPLOYEE', `${R.esicEmployeeRate}% of the ESIC wage. Deducted from the employee.`],
+  [ARREAR_MINUS_COL, 'One-month entries taken off pay: previous-month deduction and the like.'],
   ['ADVANCE DEDUCTED', 'This month\'s instalment of the salary advance (loan).'],
   ['TDS', 'Income tax deducted at source, as set by HR.'],
   ['LATE DEDUCTION', 'Pay for the late deduction days: gross (actual gross where set) ÷ month days × late deduction days. Basic / HRA / PF are on the days before this cut.'],
   [ADJUSTMENT_COL, `Adj (${RANIWALA_LABELS.adjustment}): gross minus actual gross, for the days paid. Only for actual-gross staff. PF / ESIC stay on the full gross; this brings take-home pay down to the actual gross.`],
   ['RETENTION', 'Share of gross held back during probation (0, 5 or 10%).'],
-  ['TOTAL DEDUCTIONS', 'PF + ESIC + advance + TDS + late deduction + adj + retention (+ any arrear deduction).'],
+  ['TOTAL DEDUCTIONS', 'PF + ESIC + arrear deduction + advance + TDS + late deduction + adj + retention.'],
   ['NET PAY', `Paid to the employee = ${TOTAL_EARNINGS_COL.toLowerCase()} − total deductions.`],
-  ['PF EMPLOYER', `Company's PF, ${R.pfEmployerRate}% of the Basic earned (same ceiling). Not deducted from the employee.`],
-  ['ESIC EMPLOYER', `Company's ESIC, ${R.esicEmployerRate}% of the Basic earned. Not deducted from the employee.`],
+  ['PF EMPLOYER', `Company's PF, ${R.pfEmployerRate}% of the PF wage. Not deducted from the employee.`],
+  ['ESIC EMPLOYER', `Company's ESIC, ${R.esicEmployerRate}% of the ESIC wage. Not deducted from the employee.`],
   ['ADVANCE OPENING', 'Advance (loan) balance before this month\'s deduction.'],
   ['ADVANCE BALANCE', 'Advance (loan) balance still to recover after this month.'],
 ];
+
+const SHEET_NOTE_BY_KEY = Object.fromEntries(SHEET_NOTES);
 
 /** What the retention choice means for this employee this month, in words. */
 function retentionNote(retention) {
@@ -255,6 +214,7 @@ export function EmployeePayrollModal({ row, tenant, profile, month, year, additi
     tds_monthly: Number(settings?.tds_monthly) || 0,
     pf_applicable: settings?.pf_applicable !== false,
     esic_applicable: settings?.esic_applicable !== false,
+    pf_off_months: settings?.pf_off_months || [],
   }));
   // Every change is saved by itself: 'saved' | 'saving' | 'blocked' | 'error'.
   const savedForm = useRef(JSON.stringify(form));
@@ -266,10 +226,26 @@ export function EmployeePayrollModal({ row, tenant, profile, month, year, additi
   const [skipSaving, setSkipSaving] = useState(null);
 
   const probationEnd = probationEndDate(emp, form);
-  const pay = calcRaniwalaPay({ ...inputs, settings: form, probationEnd });
-  const pfMandatory = raniwalaPfMandatory(inputs.gross, year, month);
-  // ESIC follows the Basic alone: below the limit it is always on.
-  const esicMandatory = raniwalaEsicMandatory(inputs.gross);
+  // HR's Yes / No from a month on: employee Change Salary or a Master Report import (set there, not here).
+  const calcSettings = { ...form, pf_switches: settings?.pf_switches || [], esic_switches: settings?.esic_switches || [] };
+  const pay = calcRaniwalaPay({ ...inputs, settings: calcSettings, probationEnd });
+  // A UAN keeps PF on for good; HR can only switch a single month off.
+  const uanOnFile = !!inputs.uan;
+  const pfStatus = raniwalaPfStatus({ gross: inputs.gross, uan: uanOnFile, settings: calcSettings, year, month, ctc: inputs.ctc });
+  // CTC = Gross: no PF above the compulsory Basic (raniwalaCtcIsGross).
+  const pfCtcGross = pfStatus.reason === 'ctc-gross';
+  const pfSheet = pfStatus.reason === 'sheet-on' || pfStatus.reason === 'sheet-off'
+    || (pfStatus.reason === 'off-month' && (settings?.pf_switches || []).length > 0);
+  // The sheet's decision takes the place of the compulsory rule.
+  const pfMandatory = !pfSheet && raniwalaPfMandatory(inputs.gross);
+  const esicStatus = raniwalaEsicStatus({ gross: inputs.gross, settings: calcSettings, year, month });
+  const monthKey = pfMonthKey(year, month);
+  const pfOffThisMonth = (form.pf_off_months || []).includes(monthKey);
+  const otherPfOffMonths = (form.pf_off_months || []).filter((k) => k !== monthKey);
+  const setPfOffThisMonth = (off) => setForm({
+    ...form,
+    pf_off_months: off ? [...otherPfOffMonths, monthKey].sort() : otherPfOffMonths,
+  });
   const eligibility = advanceEligibility(emp.join_date, todayStr());
   const probationOver = !!probationEnd && probationEnd <= monthEndDate(year, month);
   const monthText = monthLabel(month, year);
@@ -443,31 +419,56 @@ export function EmployeePayrollModal({ row, tenant, profile, month, year, additi
         </div>
       </Section>
 
-      <Section title="PF, ESIC and TDS" hint="PF and ESIC follow the salary rules. From October 2026 PF is compulsory for a Basic of ₹25,000 or less; above that, untick PF only for an employee it does not apply to. ESIC is always on for a Basic below ₹21,000.">
+      <Section title="PF, ESIC and TDS" hint="PF and ESIC follow the salary rules. PF is compulsory for a Basic of ₹25,000 or less. Above that, PF stays on for anyone with a UAN — switch off a single month if needed — and for the rest HR's tick decides. ESIC is always on for a Basic of ₹21,000 or less.">
         <div className="form-row">
           <div className="form-group">
             <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
               <input
                 type="checkbox"
-                checked={pfMandatory || form.pf_applicable}
-                disabled={pfMandatory}
+                checked={pfCtcGross ? false : pfSheet ? pfStatus.on || pfStatus.reason === 'off-month' : pfMandatory || uanOnFile || form.pf_applicable}
+                disabled={pfCtcGross || pfSheet || pfMandatory || uanOnFile}
                 onChange={(e) => setForm({ ...form, pf_applicable: e.target.checked })}
               />
-              <span>PF applies</span>
+              <span>PF applies (every month)</span>
             </label>
-            {pfMandatory && (
+            {pfSheet ? (
               <div className="form-hint" style={{ fontWeight: 600 }}>
-                PF is compulsory: full-month Basic {fmt(pay.structure.basic)} is not above {fmt(RANIWALA_RULES.pfBasicCeiling)} (rule from October 2026).
+                Set by HR — PF {statutoryReasonText(pfStatus, PF_STATUS_TEXT) || 'from a month on'}, carried on every month after. Change it from Employees → Change Salary (or a Master Report import).
               </div>
-            )}
+            ) : pfCtcGross ? (
+              <div className="form-hint" style={{ fontWeight: 600 }}>
+                No PF: the monthly CTC is the same as the gross ({fmt(inputs.ctc)}), so there is no employer PF on top. Basic {fmt(pay.structure.basic)} is above {fmt(RANIWALA_RULES.pfBasicCeiling)}, so PF is not compulsory. To deduct PF, enter a CTC above the gross or set PF Yes from Employees → Change Salary.
+              </div>
+            ) : pfMandatory ? (
+              <div className="form-hint" style={{ fontWeight: 600 }}>
+                PF is compulsory: full-month Basic {fmt(pay.structure.basic)} is not above {fmt(RANIWALA_RULES.pfBasicCeiling)}.
+              </div>
+            ) : uanOnFile ? (
+              <div className="form-hint" style={{ fontWeight: 600 }}>
+                UAN {emp.pf_number} is on file, so PF stays on. To skip PF, switch off just this month below.
+              </div>
+            ) : null}
+            {pfStatus.canSwitchMonth || pfOffThisMonth ? (
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', marginTop: 8 }}>
+                <input type="checkbox" checked={pfOffThisMonth} disabled={pfMandatory}
+                  onChange={(e) => setPfOffThisMonth(e.target.checked)} />
+                <span>No PF for {monthText} only</span>
+              </label>
+            ) : null}
+            <div className="form-hint">
+              PF in {monthText}: <strong>{pfStatus.on ? 'On' : 'Off'}</strong> — {statutoryReasonText(pfStatus, PF_STATUS_TEXT)}
+              {otherPfOffMonths.length ? ` · also off: ${otherPfOffMonths.map((k) => { const [y, m] = k.split('-').map(Number); return monthLabel(m - 1, y); }).join(', ')}` : ''}
+            </div>
             <label style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 12 }}>
-              <input type="checkbox" checked={esicMandatory} disabled readOnly />
+              <input type="checkbox" checked={esicStatus.on} disabled readOnly />
               <span>ESIC applies</span>
             </label>
             <div className="form-hint">
-              {esicMandatory
-                ? <strong>ESIC is always on: full-month Basic {fmt(pay.structure.basic)} is below {fmt(RANIWALA_RULES.esicBasicLimit)}, so {RANIWALA_RULES.esicEmployeeRate}% / {RANIWALA_RULES.esicEmployerRate}% of the Basic earned.</strong>
-                : `No ESIC: full-month Basic ${fmt(pay.structure.basic)} is not below ${fmt(RANIWALA_RULES.esicBasicLimit)}.`}
+              {esicStatus.reason === 'sheet-on' || esicStatus.reason === 'sheet-off'
+                ? <strong>ESIC in {monthText}: {esicStatus.on ? 'On' : 'Off'} — {statutoryReasonText(esicStatus, ESIC_STATUS_TEXT)}, carried on every month after{esicStatus.on ? ` (${RANIWALA_RULES.esicEmployeeRate}% / ${RANIWALA_RULES.esicEmployerRate}% of the Basic earned)` : ''}. Import the sheet again to change it.</strong>
+                : esicStatus.on
+                  ? <strong>ESIC is always on: full-month Basic {fmt(pay.structure.basic)} is not above {fmt(RANIWALA_RULES.esicBasicLimit)}, so {RANIWALA_RULES.esicEmployeeRate}% / {RANIWALA_RULES.esicEmployerRate}% of the Basic earned.</strong>
+                  : `No ESIC: full-month Basic ${fmt(pay.structure.basic)} is above ${fmt(RANIWALA_RULES.esicBasicLimit)}.`}
             </div>
           </div>
           <div className="form-group">
@@ -654,6 +655,7 @@ export default function RaniwalaPayrollSection({
   onProcess, onRevert, onExportGL, onExportBank, onViewSlip,
   split = null, partRuns = {}, partRows = {}, partDayOverrides = {}, setPartDayOverrides, partBusy,
   onTogglePartPf, onRunPart, onUndoPart, onSavePartPf, onDiscardPartPf, onRelease, employees = [], leavers = {},
+  reviewOpen = false, onReviewOpen, onFinalize, finalizing = false,
 }) {
   const { outletProfileIds, outlets, selectedOutletName } = useOutletView();
   const [search, setSearch] = useState('');
@@ -666,6 +668,9 @@ export default function RaniwalaPayrollSection({
   const view = split ? (tab ?? (processed ? 'final' : (split.find((p) => !partRuns[p.part])?.part ?? 'final'))) : 'final';
   const activePart = split?.find((p) => p.part === view) || null;
   const held = processed && !processed.released_at;
+  // Finalized: processed from the reviewed figures and released to employees.
+  const finalSheet = !!processed?.released_at;
+  const reviewReadOnly = isManager || profile?.role === 'management';
 
   const rowById = Object.fromEntries(rows.map((r) => [r.emp.id, r]));
   const unsaved = new Set(unsavedIds);
@@ -675,9 +680,14 @@ export default function RaniwalaPayrollSection({
       <i className="fas fa-save" /> Save
     </button>
   ) : null);
+  // Salary on hold (Employees › Withhold salary): never on the salary sheet —
+  // not on screen, in the review, the totals or the Excel. Processing skips
+  // them too, so a processed month's slips never have them (29 Nov 2026).
+  const heldRows = processed ? [] : rows.filter((r) => r.emp.is_withheld);
+  const payRows = processed ? rows : rows.filter((r) => !r.emp.is_withheld);
   const views = processed
     ? scopedToOutlet(processed.payslips || [], outletProfileIds).map(slipView)
-    : rows.map(draftView);
+    : payRows.map(draftView);
   const q = search.trim().toLowerCase();
   const shown = q ? views.filter((v) => `${v.name} ${v.d.empCode || ''} ${v.dept}`.toLowerCase().includes(q)) : views;
   // Left (or leaving) this month: their own table below, same columns.
@@ -688,8 +698,8 @@ export default function RaniwalaPayrollSection({
   const editRow = editId ? rowById[editId] : null;
 
   const sum = (pick) => sumOf(views, pick);
-  const noGross = processed ? [] : rows.filter((r) => (r.pay.structure.gross || 0) <= 1);
-  const negative = processed ? [] : rows.filter((r) => r.pay.netPay < 0);
+  const noGross = processed ? [] : payRows.filter((r) => (r.pay.structure.gross || 0) <= 1);
+  const negative = processed ? [] : payRows.filter((r) => r.pay.netPay < 0);
   const running = !processed && daysSoFar;
   const asOf = new Date().toLocaleDateString('en-IN', { day: 'numeric', month: 'short' });
   // Salary changed (e.g. an increment effective from this month) after the
@@ -711,35 +721,46 @@ export default function RaniwalaPayrollSection({
   // outlet (one sheet when a single outlet is selected), with filters on
   // every column header (lib/salarySheetExport). The main sheet holds the
   // working employees only; `onlyLeft` builds the sheet of the inactive ones.
-  const exportRegister = async (onlyLeft = false) => {
-    const sheetViews = onlyLeft ? leftViews : views.filter((v) => !leavers[v.profileId]);
-    if (!sheetViews.length) return showToast(onlyLeft ? 'No inactive employees to export' : 'No employees to export', 'warning');
+  // One salary sheet line per employee. The review screen and the Excel
+  // download are both built from these, so what HR checks is what downloads.
+  const outletNameById = Object.fromEntries((outlets || []).map((o) => [o.id, o.name]));
+  const sheetLine = (v) => {
+    const emp = empByIdAll[v.profileId];
+    const outlet = outletNameById[emp?.outlet_id] || 'No outlet';
+    const bank = sheetBank(v, emp);
+    const record = salarySheetRecord(v, {
+      division: emp?.division, department: v.dept || emp?.department, outlet, ctc: raniwalaShownCtc(emp?.slip_ctc ?? emp?.salary_ctc, v.d, year, month), bank, emp,
+      noOt: otSeparate && isFactoryOutlet(outlet),
+    });
+    return { v, emp, outlet, hdfc: isHdfc(bank), record };
+  };
+  const byOutletThenName = (a, b) => a.outlet.localeCompare(b.outlet) || a.record['EMPLOYEE NAME'].localeCompare(b.record['EMPLOYEE NAME']);
+
+  // `shown` (Salary Sheet review › Download shown rows): { ids, note } — just
+  // those employees (working and inactive), in the review's order, with the
+  // filters written on the sheet.
+  const exportRegister = async (onlyLeft = false, shown = null) => {
+    const viewById = Object.fromEntries(views.map((v) => [v.profileId, v]));
+    const sheetViews = shown
+      ? shown.ids.map((id) => viewById[id]).filter(Boolean)
+      : onlyLeft ? leftViews : views.filter((v) => !leavers[v.profileId]);
+    if (!sheetViews.length) return showToast(shown ? 'No rows shown to export' : onlyLeft ? 'No inactive employees to export' : 'No employees to export', 'warning');
     try {
-      const outletName = Object.fromEntries((outlets || []).map((o) => [o.id, o.name]));
-      const empById = empByIdAll;
       const byOutlet = new Map();
-      const lines = sheetViews
-        .map((v) => {
-          const emp = empById[v.profileId];
-          const outlet = outletName[emp?.outlet_id] || 'No outlet';
-          const bank = sheetBank(v, emp);
-          const record = registerRow(v, {
-            division: emp?.division, department: v.dept || emp?.department, outlet, ctc: emp?.salary_ctc, bank,
-            noOt: otSeparate && isFactoryOutlet(outlet),
-          });
-          return { outlet, hdfc: isHdfc(bank), record };
-        })
-        .sort((a, b) => a.outlet.localeCompare(b.outlet) || a.record['EMPLOYEE NAME'].localeCompare(b.record['EMPLOYEE NAME']));
+      const lines = shown ? sheetViews.map(sheetLine) : sheetViews.map(sheetLine).sort(byOutletThenName);
       lines.forEach(({ outlet, record }) => {
         if (!byOutlet.has(outlet)) byOutlet.set(outlet, []);
         byOutlet.get(outlet).push(record);
       });
       const groups = [...byOutlet].map(([outlet, records]) => ({ outlet, records }));
       // All Outlets: no Factory, HDFC accounts first (stable, so outlet / name order stays).
-      const allRecords = lines
-        .filter((l) => !isFactoryOutlet(l.outlet))
-        .sort((a, b) => Number(b.hdfc) - Number(a.hdfc))
-        .map((l) => l.record);
+      // Shown rows: every one of them, Factory too, in the review's order.
+      const allRecords = shown
+        ? lines.map((l) => l.record)
+        : lines
+          .filter((l) => !isFactoryOutlet(l.outlet))
+          .sort((a, b) => Number(b.hdfc) - Number(a.hdfc))
+          .map((l) => l.record);
       // A two-run month adds each part's days / PF / ESIC as a last section.
       const partKeys = [...new Set(groups.flatMap((g) => g.records).flatMap((r) => Object.keys(r)))]
         .filter((k) => !SHEET_SECTIONS.some((s) => s.keys.includes(k)));
@@ -751,12 +772,14 @@ export default function RaniwalaPayrollSection({
       const wb = buildSalaryWorkbook(ExcelJS, {
         groups,
         allRecords,
-        allNote: 'all outlets except Factory · HDFC Bank first, then other banks (filter the OUTLET column for one)',
+        allNote: shown
+          ? `${sheetViews.length} rows shown in the review · ${shown.note || 'no filter'}`
+          : 'all outlets except Factory · HDFC Bank first, then other banks (filter the OUTLET column for one)',
         sections,
-        title: `${tenant?.company_name || 'Raniwala'} — ${onlyLeft ? 'Inactive Employees Salary Sheet' : 'Salary Sheet'} — ${monthText}`,
-        subtitle: `${processed ? 'Processed payroll' : 'DRAFT — payroll not processed yet'} · ${selectedOutletName || 'All outlets'} · generated ${new Date().toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })}`,
-        summaryKeys: [CTC_COL, 'GROSS SALARY', EARNED_CTC_COL, EARNED_GROSS_COL, 'BASIC', 'HRA', 'OVERTIME', 'ARREAR / INCENTIVE (+/-)', TOTAL_EARNINGS_COL,
-          'PF EMPLOYEE', 'ESIC EMPLOYEE', 'ADVANCE DEDUCTED', 'TDS', 'LATE DEDUCTION', ADJUSTMENT_COL, 'RETENTION', 'TOTAL DEDUCTIONS', 'NET PAY',
+        title: `${tenant?.company_name || 'Raniwala'} — ${shown ? 'Salary Sheet (filtered)' : onlyLeft ? 'Inactive Employees Salary Sheet' : 'Salary Sheet'} — ${monthText}`,
+        subtitle: `${finalSheet ? `FINAL — released to employees ${new Date(processed.released_at).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })}` : processed ? 'Processed payroll — NOT released to employees yet' : 'DRAFT — payroll not processed yet'} · ${selectedOutletName || 'All outlets'}${shown ? ` · FILTERED: ${shown.note || 'no filter'}` : ''} · generated ${new Date().toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })}`,
+        summaryKeys: [CTC_COL, 'GROSS SALARY', EARNED_CTC_COL, EARNED_GROSS_COL, 'BASIC', 'HRA', 'OVERTIME', ARREAR_PLUS_COL, TOTAL_EARNINGS_COL,
+          'PF WAGE', 'ESIC WAGE', 'PF EMPLOYEE', 'ESIC EMPLOYEE', ARREAR_MINUS_COL, 'ADVANCE DEDUCTED', 'TDS', 'LATE DEDUCTION', ADJUSTMENT_COL, 'RETENTION', 'TOTAL DEDUCTIONS', 'NET PAY',
           'PF EMPLOYER', 'ESIC EMPLOYER', 'ADVANCE BALANCE'],
         // Budget on the Summary: Factory on its own, every other outlet as Office.
         departmentTotals: {
@@ -769,11 +792,13 @@ export default function RaniwalaPayrollSection({
         formulas: SHEET_FORMULAS,
       });
       const outletPart = selectedOutletName ? `_${selectedOutletName.replace(/[^a-z0-9]+/gi, '_')}` : '_all_outlets';
-      await downloadWorkbook(wb, `raniwala_${onlyLeft ? 'inactive_' : ''}salary_sheet_${year}-${String(month + 1).padStart(2, '0')}${outletPart}${processed ? '' : '_draft'}.xlsx`);
-      if (stale.length) {
+      await downloadWorkbook(wb, `raniwala_${shown ? 'filtered_' : onlyLeft ? 'inactive_' : ''}salary_sheet_${year}-${String(month + 1).padStart(2, '0')}${outletPart}${finalSheet ? '_final' : processed ? '' : '_draft'}.xlsx`);
+      if (shown) {
+        showToast(`Salary sheet exported — ${sheetViews.length} rows shown`, 'success');
+      } else if (stale.length) {
         showToast(`Salary sheet exported, but ${stale.length} employee(s) had their salary changed after processing — the sheet still has their old pay. Revert and process again.`, 'warning');
       } else {
-        showToast(processed ? 'Salary sheet exported' : 'Draft salary sheet exported — payroll is not processed yet', 'success');
+        showToast(finalSheet ? 'Final salary sheet exported' : processed ? 'Salary sheet exported — not released to employees yet' : 'Draft salary sheet exported — payroll is not processed yet', 'success');
       }
     } catch (err) {
       showToast('Could not build the salary sheet: ' + err.message, 'error');
@@ -785,6 +810,57 @@ export default function RaniwalaPayrollSection({
   // per OT hour. Everyone at the Factory with OT hours this month.
   const otSeparate = !split && factoryOtSeparate(year, month);
   const otLines = rows.filter((r) => r.ot && r.ot.hours > 0 && (!outletProfileIds || outletProfileIds.has(r.emp.id)));
+
+  // Release OT (20261121_5): employees see their OT on My Payslips (website
+  // and app) only once HR releases the month — the sheet's figures as they
+  // are now, kept as released. Always the whole Factory sheet, whatever
+  // outlet is on screen.
+  const otPerHour = (base) => Math.round((base / monthDays / 8) * 100) / 100;
+  const otReleaseLines = rows
+    .filter((r) => r.ot && r.ot.hours > 0)
+    .map((r) => ({ profile_id: r.emp.id, hours: r.ot.hours, per_hour: otPerHour(r.ot.base), pay: r.ot.pay }));
+  const [otRelease, setOtRelease] = useState(null); // { byId, releasedAt, count }
+  const [otBusy, setOtBusy] = useState(false);
+  useEffect(() => {
+    if (!otSeparate || isManager || !tenant?.id) { setOtRelease(null); return undefined; }
+    let cancelled = false;
+    fetchReleasedOt(tenant.id, year, month).then(({ data }) => { if (!cancelled) setOtRelease(data); });
+    return () => { cancelled = true; };
+  }, [otSeparate, isManager, tenant?.id, year, month]);
+  const otReleased = !!otRelease?.count;
+  // Sheet changed since the release (attendance or HR's OT hours edited).
+  const otChanged = !otReleased ? 0 : (() => {
+    const now = Object.fromEntries(otReleaseLines.map((l) => [l.profile_id, l]));
+    const ids = new Set([...Object.keys(now), ...Object.keys(otRelease.byId)]);
+    let n = 0;
+    ids.forEach((id) => {
+      const a = now[id]; const b = otRelease.byId[id];
+      if (!a || !b || Number(a.hours) !== b.hours || Number(a.pay) !== b.pay) n += 1;
+    });
+    return n;
+  })();
+  const releaseOtNow = async () => {
+    if (!otReleaseLines.length) return showToast('No Factory overtime this month', 'warning');
+    const total = otReleaseLines.reduce((t, l) => t + (Number(l.pay) || 0), 0);
+    if (!confirm(`${otReleased ? 'Release again' : 'Release'} ${monthLabel(month, year)} Factory OT to employees?\n\n${otReleaseLines.length} employees · ${fmt(total)}\n\nEach of them will see their OT hours and amount on My Payslips (website and app).`)) return;
+    setOtBusy(true);
+    const { error } = await releaseOt(year, month, monthDays, otReleaseLines);
+    const { data } = error ? { data: otRelease } : await fetchReleasedOt(tenant.id, year, month);
+    setOtBusy(false);
+    if (error) return showToast('Could not release OT: ' + error.message, 'error');
+    setOtRelease(data);
+    showToast(`OT released to ${otReleaseLines.length} employees`, 'success');
+  };
+  const holdOtNow = async () => {
+    if (!confirm(`Hold ${monthLabel(month, year)} Factory OT? Employees stop seeing their OT until you release it again.`)) return;
+    setOtBusy(true);
+    const { error } = await holdOt(year, month);
+    setOtBusy(false);
+    if (error) return showToast('Could not hold OT: ' + error.message, 'error');
+    setOtRelease({ byId: {}, releasedAt: null, count: 0 });
+    showToast('OT held — employees cannot see it', 'warning');
+  };
+
   const exportOtSheet = async () => {
     if (!otLines.length) return showToast('No Factory overtime this month', 'warning');
     try {
@@ -1002,6 +1078,25 @@ export default function RaniwalaPayrollSection({
 
   return (
     <>
+      {heldRows.length > 0 && (
+        <div className="card" style={{ marginBottom: 16, borderColor: 'var(--warning)' }}>
+          <div style={{ padding: '12px 20px', fontSize: 13, display: 'flex', gap: 10 }}>
+            <i className="fas fa-pause-circle" style={{ color: 'var(--warning)', marginTop: 2 }} />
+            <span>
+              <strong>{heldRows.length}</strong> employee(s) on salary hold are left out of the salary sheet (screen and Excel) and are skipped when payroll is processed.
+              Release the hold from the employee&apos;s profile to bring them back.
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 8 }}>
+                {heldRows.map((r) => (
+                  <Link key={r.emp.id} to={`/employees?edit=${r.emp.id}`} className="badge badge-warning"
+                    title={r.emp.withheld_reason ? `On hold: ${r.emp.withheld_reason}` : 'Salary on hold'}>
+                    {r.emp.employee_id ? `${r.emp.employee_id} · ` : ''}{fullName(r.emp)}
+                  </Link>
+                ))}
+              </div>
+            </span>
+          </div>
+        </div>
+      )}
       {noGross.length > 0 && (
         <div className="card" style={{ marginBottom: 16, borderColor: 'var(--danger)' }}>
           <div style={{ padding: '12px 20px', fontSize: 13, display: 'flex', gap: 10 }}>
@@ -1096,8 +1191,9 @@ export default function RaniwalaPayrollSection({
             <button className="btn btn-outline btn-sm" onClick={() => setShowGuide((v) => !v)}>
               <i className="fas fa-question-circle" /> {showGuide ? 'Hide rules' : 'How it is calculated'}
             </button>
-            <button className="btn btn-outline btn-sm" onClick={() => exportRegister()} title="Every working employee with every component (inactive employees have their own sheet)">
-              <i className="fas fa-file-excel" /> Salary Sheet
+            <button className={`btn btn-sm ${finalSheet ? 'btn-outline' : 'btn-primary'}`} onClick={() => onReviewOpen?.(true)}
+              title="Review every figure of every employee, correct what looks wrong, then finalize and download">
+              <i className="fas fa-file-excel" /> Salary Sheet{finalSheet ? ' (final)' : ''}
             </button>
             {otSeparate && !isManager && (
               <button className="btn btn-outline btn-sm" onClick={exportOtSheet} disabled={!otLines.length}
@@ -1105,6 +1201,27 @@ export default function RaniwalaPayrollSection({
                 <i className="fas fa-clock" /> Factory OT Sheet{otLines.length ? ` (${otLines.length})` : ''}
               </button>
             )}
+            {otSeparate && !isManager && otRelease && (otReleased ? (
+              <>
+                <span className="badge badge-info" title={`OT released ${new Date(otRelease.releasedAt).toLocaleString('en-IN')} — ${otRelease.count} employees see it`}>
+                  <i className="fas fa-eye" /> OT visible to employees
+                </span>
+                {otChanged > 0 && (
+                  <button className="btn btn-primary btn-sm" onClick={releaseOtNow} disabled={otBusy}
+                    title="The OT sheet changed after it was released — employees still see the released figures">
+                    <i className="fas fa-sync" /> Update released OT ({otChanged} changed)
+                  </button>
+                )}
+                <button className="btn btn-outline btn-sm" onClick={holdOtNow} disabled={otBusy}>
+                  <i className="fas fa-eye-slash" /> Hold OT
+                </button>
+              </>
+            ) : (
+              <button className="btn btn-success btn-sm" onClick={releaseOtNow} disabled={otBusy || !otReleaseLines.length}
+                title="Employees see their OT hours and amount on My Payslips once released">
+                <i className="fas fa-paper-plane" /> Release OT to employees
+              </button>
+            ))}
             {processed && (
               <>
                 <button className="btn btn-outline btn-sm" onClick={onExportGL} title="Department-level debit/credit journal">
@@ -1223,6 +1340,49 @@ export default function RaniwalaPayrollSection({
           </div>
           {renderTable(shownLeft, 'No inactive employees match the search')}
         </div>
+      )}
+
+      {reviewOpen && !activePart && (
+        <RaniwalaSalaryReview
+          show onClose={() => onReviewOpen?.(false)}
+          tenantId={tenant?.id} month={month} year={year}
+          lines={views.map(sheetLine).sort(byOutletThenName).map(({ v, emp, record }) => ({
+            id: v.profileId, name: v.name, leaver: !!leavers[v.profileId], record, emp, slip: v.slip || null, parts: (v.d.parts || []).length,
+            pay: processed ? null : rowById[v.profileId]?.pay || null,
+            autoDays: processed ? undefined : autoPaidDays[v.profileId],
+            hrDays: processed ? undefined : hrPaidDays[v.profileId],
+          }))}
+          sections={SHEET_SECTIONS}
+          notes={SHEET_NOTE_BY_KEY}
+          formulas={SHEET_FORMULAS}
+          ties={SHEET_TIES}
+          state={finalSheet ? 'final' : processed ? 'held' : 'draft'}
+          releasedAt={processed?.released_at}
+          readOnly={reviewReadOnly}
+          canEdit={!processed && !reviewReadOnly}
+          daysLocked={!!split}
+          outletScoped={selectedOutletName || null}
+          stale={stale}
+          paidDaysOf={(id) => Math.max(0, (workDayOverrides[id] ?? monthDays) - (lateDays[id] || 0))}
+          onPaidDays={(id, typed) => setWorkDayOverrides((prev) => ({ ...prev, [id]: typed + (lateDays[id] || 0) }))}
+          lateOf={(id) => lateDays[id]}
+          onLate={onLateDaysChange}
+          tdsOf={(id) => Number(rowById[id]?.settings?.tds_monthly) || 0}
+          onTds={async (id, n) => {
+            const { data, error } = await savePayrollSettings(tenant.id, id, { tds_monthly: n });
+            if (error) return showToast('Could not save TDS: ' + error.message, 'error');
+            onSettingsSaved(data);
+          }}
+          onDetails={setEditId}
+          onViewSlip={onViewSlip}
+          inputsStatus={inputsStatus}
+          unsavedCount={new Set(unsavedIds.map((k) => k.split(':')[0])).size}
+          onSaveInputs={onSaveInputs}
+          onDownload={exportRegister}
+          onFinalize={onFinalize}
+          onReopen={onRevert}
+          busy={finalizing || processing}
+        />
       )}
 
       {editRow && (

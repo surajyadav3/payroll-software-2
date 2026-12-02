@@ -8,6 +8,7 @@ import { fetchPayslipsByMonth } from '@/services/payrollService';
 import { listSalaryAdditionsNamed, createSalaryAdditions } from '@/services/salaryAdditionsService';
 import { fmt, monthLabel, scopedToOutlet, isRaniwalaTenant } from '@/lib/helpers';
 import ArrearsTab from '@/components/payroll/ArrearsTab';
+import AttendanceDifferenceTab from '@/components/payroll/AttendanceDifferenceTab';
 import { parseBreakdown, raniwalaPfDifference, raniwalaSplitFor, RANIWALA_SPLIT_MONTHS } from '@/lib/raniwalaPayroll';
 import * as XLSX from 'xlsx';
 
@@ -28,8 +29,10 @@ const ITEM = {
 };
 
 /**
- * Difference (Raniwala): two tabs — Arrears (HR adds an arrear per employee
- * for a payroll month; see ArrearsTab) and PF Difference.
+ * Difference (Raniwala): Arrears (HR adds an arrear per employee for a
+ * payroll month; see ArrearsTab), Attendance Difference (attendance vs the
+ * payslip's paid days, paid as next month's arrear once HR approves; see
+ * AttendanceDifferenceTab) and PF Difference. HR only (payroll route).
  */
 export default function PfDifferencePage() {
   const { tenant } = useAuth();
@@ -48,14 +51,16 @@ export default function PfDifferencePage() {
     <>
       <Header title="Difference" breadcrumb={tab === 'arrears'
         ? "Arrears paid in a month's payroll — salary sheet and payslip"
-        : `PF taken in ${monthLabel(SOURCE.month, SOURCE.year)} above the new monthly cap`} />
+        : tab === 'attendance'
+          ? 'Attendance vs paid days of a processed month — paid next month once you approve'
+          : `PF taken in ${monthLabel(SOURCE.month, SOURCE.year)} above the new monthly cap`} />
       <div className="page-content">
         <div className="tabs">
-          {[['arrears', 'Arrears'], ['pf', `PF Difference (${monthLabel(SOURCE.month, SOURCE.year)})`]].map(([k, l]) => (
+          {[['arrears', 'Arrears'], ['attendance', 'Attendance Difference'], ['pf', `PF Difference (${monthLabel(SOURCE.month, SOURCE.year)})`]].map(([k, l]) => (
             <button key={k} className={`tab-btn ${tab === k ? 'active' : ''}`} onClick={() => setTab(k)}>{l}</button>
           ))}
         </div>
-        {tab === 'arrears' ? <ArrearsTab /> : <PfDifferenceTab />}
+        {tab === 'arrears' ? <ArrearsTab /> : tab === 'attendance' ? <AttendanceDifferenceTab /> : <PfDifferenceTab />}
       </div>
     </>
   );

@@ -39,6 +39,7 @@ const ACTIONS = [
   { label: 'View Team Attendance', icon: 'fa-fingerprint', href: { manager: '/manager-attendance', admin: '/attendance', superadmin: '/attendance' }, roles: ['manager', 'admin', 'superadmin'], featureKey: 'attendance' },
   { label: 'View Employee Calendar', icon: 'fa-calendar-day', href: { manager: '/manager-employee-calendar', admin: '/employee-calendar', superadmin: '/employee-calendar' }, roles: ['manager', 'admin', 'superadmin'], featureKey: 'employee_calendar' },
   { label: 'Post a Job', keywords: ['job posting', 'vacancy'], icon: 'fa-briefcase', href: '/hiring', roles: ['manager', 'admin', 'superadmin'], featureKey: 'hiring' },
+  { label: 'Screen Resumes (ATS)', keywords: ['ats', 'resume', 'cv', 'shortlist', 'candidates', 'screening', 'applicant tracking'], icon: 'fa-ranking-star', href: '/resume-screening', roles: ['manager', 'admin', 'superadmin'], featureKey: 'ats_screening' },
   { label: 'Request Headcount', icon: 'fa-user-plus', href: '/headcount-requests', roles: ['manager', 'admin', 'superadmin'], featureKey: 'headcount_requests' },
   { label: 'Schedule Interview', icon: 'fa-comments', href: '/interviews', roles: ['manager', 'admin', 'superadmin'], featureKey: 'interviews' },
   { label: 'Send Offer Letter', icon: 'fa-file-signature', href: '/offer-letters', roles: ['manager', 'admin', 'superadmin'], featureKey: 'offer_letters' },
@@ -48,6 +49,7 @@ const ACTIONS = [
   // ── HR / Admin only ──────────────────────────────────────────────────
   { label: 'Add or Manage Employees', keywords: ['new hire', 'employee directory', 'onboard'], icon: 'fa-users', href: '/employees', roles: ['admin', 'superadmin'], featureKey: 'employees' },
   { label: 'Manage Company Assets', keywords: ['inventory', 'equipment', 'assign laptop'], icon: 'fa-boxes-stacked', href: '/assets', roles: ['admin', 'superadmin'], featureKey: 'assets' },
+  { label: 'Send Joining Form', keywords: ['new joiner link', 'joining documents', 'temporary code'], icon: 'fa-file-signature', href: '/joining-forms', roles: ['admin', 'superadmin'], featureKey: 'joining_forms' },
   { label: 'Start Onboarding', keywords: ['new hire checklist'], icon: 'fa-clipboard-check', href: '/onboarding', roles: ['admin', 'superadmin'], featureKey: 'onboarding' },
   { label: 'Start Offboarding', keywords: ['exit process', 'resignation'], icon: 'fa-door-open', href: '/offboarding', roles: ['admin', 'superadmin'], featureKey: 'offboarding' },
   { label: 'Review Grievances', keywords: ['hr case', 'complaint'], icon: 'fa-exclamation-circle', href: '/grievances', roles: ['admin', 'superadmin'], featureKey: 'grievances' },

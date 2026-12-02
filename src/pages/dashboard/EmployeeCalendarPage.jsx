@@ -6,18 +6,20 @@ import { showToast } from '@/components/Toast';
 import { useAuth } from '@/context/AuthContext';
 import { useOutletView } from '@/context/OutletViewContext';
 import { listActiveEmployees } from '@/services/employeeService';
-import { fetchMyMonthAttendance, fetchEmployeeProfileInfo, fetchTeamAttendance, fetchAllTenantAttendance } from '@/services/attendanceService';
+import { fetchMyMonthAttendance, fetchEmployeeProfileInfo, fetchTeamAttendance, fetchAllTenantAttendance, fetchAttendanceChangeHistory } from '@/services/attendanceService';
 import { fetchHolidaysInRange } from '@/services/holidayService';
 import { fetchTenantLeaveBalances } from '@/services/leaveLedgerService';
 import {
   fmt, fmtTime12, fmtDuration, dateStr, monthLabel, fullName, scopedToOutlet, isTenantWeeklyOff,
   holidayForEmployee, isBeforeJoining, isShortDay, MONTHLY_LATE_HIGHLIGHT_LIMIT, toTitleCase, probationInfo, isRaniwalaTenant, raniwalaPayableOtHours,
-  earlyLateKindLabel, earlyLateDayNote, comparePunches,
+  earlyLateKindLabel, earlyLateDayNote, comparePunches, isHrSupport, isManagementLogin,
 } from '@/lib/helpers';
 import ExtraHoursCell from '@/components/ExtraHoursCell';
 import { AttendanceContent } from '@/pages/employee/MyAttendancePage';
 import EditAttendanceDayModal from '@/components/EditAttendanceDayModal';
+import AttendanceHistoryModal from '@/components/AttendanceHistoryModal';
 import { useMonthPaidDays, paidDaysBox } from '@/hooks/useMonthPaidDays';
+import { showsNamedLeave, showsSandwichAbsent, UNPAID_LEAVE_LABEL } from '@/lib/paidDays';
 
 function getFirstIn(punches) {
   return (punches || [])
@@ -54,6 +56,7 @@ const STATUS_COLOR = {
   Leave: 'var(--purple)',
   Holiday: 'var(--info, #0ea5e9)',
   'Pending Approval': 'var(--warning)',
+  'Weekly Off': 'var(--info, #0ea5e9)',
 };
 
 const now = new Date();
@@ -84,6 +87,10 @@ export default function EmployeeCalendarPage() {
   // Raniwala HR edits a day right here (20261031_2): { date, rec, status }.
   const [editDay, setEditDay] = useState(null);
   const [reloadKey, setReloadKey] = useState(0);
+  // Raniwala HR / HR Support: attendance change history (20261130_2).
+  // { employee (null = all), year, month, focusDate } while the panel is open.
+  const [historyFor, setHistoryFor] = useState(null);
+  const [changedDates, setChangedDates] = useState(() => new Set());
 
   // By-date mode: only absent/late employees for one selected date
   const [dateForList, setDateForList] = useState(dateStr(now));
@@ -126,7 +133,8 @@ export default function EmployeeCalendarPage() {
     if (!tenant) return;
     setLoadingEmps(true);
     listActiveEmployees(tenant.id).then(({ data }) => {
-      const scoped = scopedToOutlet(data || [], outletProfileIds, 'id');
+      // Management (owners') logins have no attendance: never listed here.
+      const scoped = scopedToOutlet(data || [], outletProfileIds, 'id').filter((e) => !isManagementLogin(e));
       setEmployees(scoped);
       setSelectedId((prev) => (prev && scoped.some((e) => e.id === prev) ? prev : ''));
       setLoadingEmps(false);
@@ -274,6 +282,24 @@ export default function EmployeeCalendarPage() {
   const selectedOutlet = outletById[selectedEmp?.outlet_id];
   const raniwala = isRaniwalaTenant(tenant);
   const canEdit = raniwala && ['admin', 'superadmin'].includes(profile?.role);
+  // Change history: HR and HR Support (both role admin) — not managers,
+  // Management or employees (20261130_2).
+  const canSeeHistory = canEdit;
+
+  // Days of the shown month someone changed, for the row history icon.
+  useEffect(() => {
+    setChangedDates(new Set());
+    if (!canSeeHistory || !selectedId || !tenant?.id) return undefined;
+    let cancelled = false;
+    const from = dateStr(new Date(viewYear, viewMonth, 1));
+    const to = dateStr(new Date(viewYear, viewMonth + 1, 0));
+    fetchAttendanceChangeHistory(tenant.id, from, to, selectedId)
+      .then((rows) => { if (!cancelled) setChangedDates(new Set(rows.map((r) => r.date))); })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [canSeeHistory, selectedId, tenant?.id, viewYear, viewMonth, reloadKey]);
+
+  const openHistory = (employee, year, month, focusDate = null) => setHistoryFor({ employee, year, month, focusDate });
 
   // Build days for the selected month, latest first, skipping future dates
   // and the days before the employee joined.
@@ -298,33 +324,52 @@ export default function EmployeeCalendarPage() {
   const monthPay = useMonthPaidDays({
     tenant, employee: selectedEmp, outlet: selectedOutlet, year: viewYear, month: viewMonth, reloadKey,
   });
-  const paidBox = paidDaysBox(monthPay);
+  // Attendance vs paid: full HR only — not HR Support, not a manager.
+  const paidBox = paidDaysBox(monthPay, { showAttendance: ['admin', 'superadmin'].includes(profile?.role) && !isHrSupport(profile) });
 
   // A day with no attendance row: the employee's outlet holiday, their weekly
   // off, else an absence. A weekly off / holiday the sandwich rule took (or,
   // with no present day in the month, every one of them) is Absent / Leave.
-  const dayStatus = (rec, dayObj, date) => rec?.status
+  // A half-day leave date with no punch / Absent: Half Day, the other half
+  // marked present (paidDays' HALF_LEAVE_PRESENT_FROM).
+  // A weekly off / holiday the sandwich rule left unpaid is Absent, even with
+  // the 'Leave' row the DB writes between two unpaid leaves.
+  const sandwichAbsent = (rec, date) => showsSandwichAbsent(monthPay.absent, date, rec);
+  // Own Marriage / Misfortune Leave (also when HR switched an Earned Leave to
+  // one): 'Leave', never Absent, paid in full. Unpaid Leave (or Earned Leave
+  // past its balance): 'Leave', not paid. dayLabel names them.
+  const leaveLabel = (rec, date) => (!sandwichAbsent(rec, date) && showsNamedLeave(monthPay.namedLeave[date], rec)
+    ? monthPay.namedLeave[date] : null);
+  const dayStatus = (rec, dayObj, date) => (sandwichAbsent(rec, date) ? 'Absent' : leaveLabel(rec, date) ? 'Leave' : null)
+    || (monthPay.halfPresent.has(date) ? 'Half Day' : rec?.status)
     || (monthPay.absent.has(date) ? 'Absent' : monthPay.leave.has(date) ? 'Leave'
       : holidayForEmployee(monthHolidays, date, selectedEmp, selectedOutlet) ? 'Holiday'
       : isTenantWeeklyOff(dayObj, tenant, selectedOutlet, selectedEmp) ? 'Weekend'
         : 'Absent');
+  // The status as shown / exported: a special leave day reads its type.
+  const dayLabel = (rec, dayObj, date) => leaveLabel(rec, date) || dayStatus(rec, dayObj, date);
 
   // Month summary stats. An untouched weekly off is skipped, but one the
   // employee actually punched on counts like any other worked day.
-  const stats = { present: 0, absent: 0, halfDay: 0, late: 0, leave: 0, earlyLate: 0, mispunch: 0, otHours: 0, compOff: 0 };
+  // holiday: a paid holiday the employee did not work (outlet holiday or one HR
+  // set), not taken by the sandwich rule — paid like a present day (Raniwala).
+  const stats = { present: 0, holiday: 0, absent: 0, halfDay: 0, late: 0, leave: 0, unpaidLeave: 0, earlyLate: 0, mispunch: 0, otHours: 0, compOff: 0 };
   days.forEach(({ rec, dayObj, date }) => {
     if (rec) {
       if (selectedEmp?.overtime_applicable) {
-        stats.otHours += raniwalaPayableOtHours(rec.total_hours, isTenantWeeklyOff(dayObj, tenant, selectedOutlet, selectedEmp));
+        stats.otHours += raniwalaPayableOtHours(rec.total_hours, isTenantWeeklyOff(dayObj, tenant, selectedOutlet, selectedEmp), rec.half_leave_work, rec.after_shift_hours);
       }
       stats.compOff += Number(rec.comp_off_credit) || 0;
     }
     const s = dayStatus(rec, dayObj, date);
-    if (!rec && s !== 'Absent' && s !== 'Leave') return;
+    if (s === 'Holiday') { stats.holiday++; return; } // outlet holiday, or HR set it as one (20261128_4)
+    if (!rec && s !== 'Absent' && s !== 'Leave' && s !== 'Half Day') return;
+    if (s === 'Weekly Off') return; // HR set it as a weekly off (20261126_6)
     if (s === 'Present') stats.present++;
     else if (s === 'Late') { stats.present++; stats.late++; }
     else if (s === 'Half Day') stats.halfDay++;
     else if (s === 'Mispunch') stats.mispunch++;
+    else if (s === 'Leave' && leaveLabel(rec, date) === UNPAID_LEAVE_LABEL) stats.unpaidLeave++;
     else if (s === 'Leave') stats.leave++;
     else stats.absent++;
     if (rec?.early_late_flag) stats.earlyLate++;
@@ -344,7 +389,7 @@ export default function EmployeeCalendarPage() {
       wsData.push([
         date,
         dayObj.toLocaleDateString('en-IN', { weekday: 'short' }),
-        dayStatus(rec, dayObj, date),
+        dayLabel(rec, dayObj, date),
         rec ? (getFirstIn(rec.punches) || '') : '',
         rec ? (getLastOut(rec.punches) || '') : '',
         rec?.total_hours ? fmtDuration(rec.total_hours) : '',
@@ -354,7 +399,7 @@ export default function EmployeeCalendarPage() {
       ]);
     });
     const ws = XLSX.utils.aoa_to_sheet(wsData);
-    ws['!cols'] = [{ wch: 14 }, { wch: 6 }, { wch: 10 }, { wch: 12 }, { wch: 12 }, { wch: 14 }, { wch: 32 }];
+    ws['!cols'] = [{ wch: 14 }, { wch: 6 }, { wch: 18 },{ wch: 12 }, { wch: 12 }, { wch: 14 }, { wch: 32 }];
     ws['!merges'] = [
       { s: { r: 0, c: 0 }, e: { r: 0, c: 6 } },
       { s: { r: 1, c: 0 }, e: { r: 1, c: 6 } },
@@ -373,16 +418,37 @@ export default function EmployeeCalendarPage() {
         title="Employee Calendar"
         breadcrumb="Dashboard / Employee Calendar"
         actions={
-          viewMode === 'employee' && selectedId && days.length > 0 ? (
-            <button className="btn btn-outline" onClick={exportToExcel}>
-              <i className="fas fa-file-excel" style={{ marginRight: 6 }} />
-              Export to Excel
-            </button>
+          viewMode === 'employee' && selectedId ? (
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              {canSeeHistory && selectedEmp && (
+                <button className="btn btn-outline" onClick={() => openHistory(selectedEmp, viewYear, viewMonth)}
+                  title="Who changed this employee's attendance this month, when, why, and what it was before (HR only)">
+                  <i className="fas fa-clock-rotate-left" style={{ marginRight: 6 }} />
+                  History
+                </button>
+              )}
+              {days.length > 0 && (
+                <button className="btn btn-outline" onClick={exportToExcel}>
+                  <i className="fas fa-file-excel" style={{ marginRight: 6 }} />
+                  Export to Excel
+                </button>
+              )}
+            </div>
           ) : viewMode === 'date' ? (
-            <button className="btn btn-outline" onClick={downloadDateModeList} disabled={loadingDateList || dateModeRows.length === 0}>
-              <i className="fas fa-download" style={{ marginRight: 6 }} />
-              Download List
-            </button>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              {canSeeHistory && dateForList && (
+                <button className="btn btn-outline"
+                  onClick={() => openHistory(null, Number(dateForList.slice(0, 4)), Number(dateForList.slice(5, 7)) - 1, dateForList)}
+                  title="Every employee's attendance changes on this date (and the whole month): who, when, why (HR only)">
+                  <i className="fas fa-clock-rotate-left" style={{ marginRight: 6 }} />
+                  Change History
+                </button>
+              )}
+              <button className="btn btn-outline" onClick={downloadDateModeList} disabled={loadingDateList || dateModeRows.length === 0}>
+                <i className="fas fa-download" style={{ marginRight: 6 }} />
+                Download List
+              </button>
+            </div>
           ) : null
         }
       />
@@ -635,12 +701,16 @@ export default function EmployeeCalendarPage() {
             {/* Stats bar */}
             <div style={{ display: 'flex', gap: 28, padding: '14px 20px', borderBottom: '1px solid var(--border)', flexWrap: 'wrap' }}>
               {[
-                ['Present', stats.present, 'var(--success)', false],
+                ['Present', stats.present, 'var(--success)', false,
+                  raniwala && stats.holiday ? `${stats.present} present + ${stats.holiday} paid holiday${stats.holiday === 1 ? '' : 's'}` : undefined,
+                  raniwala && stats.holiday ? `with holidays: ${stats.present + stats.holiday}` : undefined],
+                ...(raniwala ? [['Holiday', stats.holiday, 'var(--info, #0ea5e9)', false, 'Paid holidays this month the employee did not work (a worked holiday counts as Present)']] : []),
                 ['Absent', stats.absent, 'var(--danger)', false],
                 ['Half Day', stats.halfDay, 'var(--warning)', false],
                 ['Late', stats.late, 'var(--accent)', stats.late > MONTHLY_LATE_HIGHLIGHT_LIMIT],
                 ['Mispunch', stats.mispunch, 'var(--danger)', false],
                 ['Leave', stats.leave, 'var(--purple)', false],
+                ...(raniwala ? [['Unpaid Leave', stats.unpaidLeave, 'var(--danger)', false]] : []),
                 ['Early Left / Late Arrival', stats.earlyLate, 'var(--danger)', false],
                 ...(raniwala ? [
                   ...(selectedEmp?.overtime_applicable ? [['OT Hours (payable)', stats.otHours, 'var(--success)', false]] : []),
@@ -700,11 +770,13 @@ export default function EmployeeCalendarPage() {
                     // Raniwala: leave = light blue pill, dark blue "On Leave" text, same as the calendar tile.
                     const rwLeave = raniwala && status === 'Leave';
                     // A weekly off / holiday the paid-days rules took (no row of its own).
-                    const offTaken = !rec && (monthPay.absent.has(date) || monthPay.leave.has(date));
-                    const color = rwLeave ? '#1E3A8A' : STATUS_COLOR[status];
+                    const offTaken = sandwichAbsent(rec, date) || (!rec && monthPay.leave.has(date));
+                    const label = leaveLabel(rec, date);
+                    const unpaidLeave = rwLeave && label === UNPAID_LEAVE_LABEL;
+                    const color = unpaidLeave ? STATUS_COLOR.Absent : rwLeave ? '#1E3A8A' : STATUS_COLOR[status];
 
                     return (
-                      <tr key={date} style={!rec && (status === 'Weekend' || status === 'Holiday') ? { opacity: 0.55 } : undefined}>
+                      <tr key={date} style={(!rec && status === 'Weekend') || status === 'Holiday' || status === 'Weekly Off' ? { opacity: 0.55 } : undefined}>
                         <td style={{ fontFamily: 'monospace', fontSize: 13 }}>{date}</td>
                         <td style={{ fontSize: 12, color: isWeekend ? 'var(--text-muted)' : undefined }}>{dayName}</td>
                         <td>
@@ -716,12 +788,15 @@ export default function EmployeeCalendarPage() {
                             style={{
                             display: 'inline-block', padding: '2px 8px', borderRadius: 12,
                             fontSize: 11, fontWeight: 600,
-                            background: rwLeave ? '#DBEAFE' : color ? `${color}22` : 'var(--bg-card)',
+                            background: rwLeave && !unpaidLeave ? '#DBEAFE' : color ? `${color}22` : 'var(--bg-card)',
                             color: color || 'var(--text-muted)',
-                            border: `1px solid ${rwLeave ? '#93C5FD' : color || 'var(--border)'}`,
+                            border: `1px solid ${rwLeave && !unpaidLeave ? '#93C5FD' : color || 'var(--border)'}`,
                           }}>
-                            {rwLeave ? 'On Leave' : status}
+                            {rwLeave ? (label || 'On Leave') : status}
                           </span>
+                          {rwLeave && label && (
+                            <div style={{ fontSize: 10, color: 'var(--text-muted)', marginTop: 2 }}>{unpaidLeave ? 'Not paid' : 'Paid, full day'}</div>
+                          )}
                           {offTaken && (
                             <div style={{ fontSize: 10, color: 'var(--text-muted)', marginTop: 2 }}>
                               {monthPay.neverPresent && status === 'Absent' ? 'No present day' : 'Sandwich'}
@@ -749,7 +824,7 @@ export default function EmployeeCalendarPage() {
                         </td>
                         {raniwala && (
                           <td style={{ fontSize: 12 }}>
-                            <ExtraHoursCell totalHours={rec?.total_hours} overtime={selectedEmp?.overtime_applicable} compOffCredit={Number(rec?.comp_off_credit) || 0} offDay={isWeekend} />
+                            <ExtraHoursCell totalHours={rec?.total_hours} overtime={selectedEmp?.overtime_applicable} compOffCredit={Number(rec?.comp_off_credit) || 0} offDay={isWeekend} halfLeave={!!rec?.half_leave_work} afterShift={rec?.after_shift_hours} />
                           </td>
                         )}
                         <td style={{ textAlign: 'center' }}>
@@ -766,8 +841,15 @@ export default function EmployeeCalendarPage() {
                           )}
                         </td>
                         {canEdit && (
-                          <td style={{ textAlign: 'right' }}>
-                            <button className="btn btn-outline btn-sm" title="Change this day's status (Present / Late / Half Day / Absent / Grace)"
+                          <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                            {canSeeHistory && changedDates.has(date) && (
+                              <button className="btn btn-outline btn-sm" style={{ marginRight: 6 }}
+                                title="This day was changed — see who changed it, when and why"
+                                onClick={() => openHistory(selectedEmp, viewYear, viewMonth, date)}>
+                                <i className="fas fa-clock-rotate-left" />
+                              </button>
+                            )}
+                            <button className="btn btn-outline btn-sm" title="Change this day's status (Present / Late / Half Day / Absent / Grace / Weekly Off / Holiday)"
                               onClick={() => setEditDay({ date, rec, status })}>
                               <i className="fas fa-pen" /> Edit
                             </button>
@@ -793,6 +875,20 @@ export default function EmployeeCalendarPage() {
         currentStatus={editDay?.status}
         onSaved={() => setReloadKey((k) => k + 1)}
       />
+
+      {canSeeHistory && (
+        <AttendanceHistoryModal
+          show={!!historyFor}
+          onClose={() => setHistoryFor(null)}
+          tenant={tenant}
+          year={historyFor?.year ?? viewYear}
+          month={historyFor?.month ?? viewMonth}
+          employee={historyFor?.employee || null}
+          focusDate={historyFor?.focusDate || null}
+          scopeIds={historyFor && !historyFor.employee ? employees.map((e) => e.id) : null}
+          reloadKey={reloadKey}
+        />
+      )}
     </div>
   );
 }

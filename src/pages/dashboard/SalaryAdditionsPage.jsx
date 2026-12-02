@@ -6,7 +6,7 @@ import { useAuth } from '@/context/AuthContext';
 import { useOutletView } from '@/context/OutletViewContext';
 import { listSalaryAdditions, createSalaryAddition, deleteSalaryAddition } from '@/services/salaryAdditionsService';
 import { listActiveEmployees } from '@/services/employeeService';
-import { fmt, fullName, monthLabel, getInitials, getAvatarColor, scopedToOutlet, isRaniwalaTenant, isRaniwalaHrLogin } from '@/lib/helpers';
+import { fmt, fullName, monthLabel, getInitials, getAvatarColor, scopedToOutlet, isRaniwalaTenant, isRaniwalaNonPayrollLogin } from '@/lib/helpers';
 
 const PRESETS = ['Arrears', 'Incentive', 'Retention Bonus', 'Leave Encashment', 'Gratuity Payout', 'Other'];
 
@@ -40,7 +40,7 @@ export default function SalaryAdditionsPage() {
       ]);
       setRows(scopedToOutlet(rowsRes.data, outletProfileIds));
       // Raniwala: the HR logins get no salary lines.
-      setEmployees(scopedToOutlet(empsRes.data, outletProfileIds, 'id').filter((e) => !(isRaniwalaTenant(tenant) && isRaniwalaHrLogin(e))));
+      setEmployees(scopedToOutlet(empsRes.data, outletProfileIds, 'id').filter((e) => !(isRaniwalaTenant(tenant) && isRaniwalaNonPayrollLogin(e))));
     } finally {
       setLoading(false);
     }

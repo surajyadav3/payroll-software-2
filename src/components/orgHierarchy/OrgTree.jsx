@@ -15,9 +15,11 @@ const UNLINKED_ID = 'unlinked';
  * department's top people sit under a department card (with a note of who
  * they report to outside it).
  *
- * topManagement (Raniwala): per HR's HOD sheet the chart is headed by
- * Abhiyant Sir → Abhishek Sir → the heads with no manager_id. Until the two
- * have Management accounts, both are display-only cards. Top-level accounts that have no
+ * topManagement (Raniwala): the chart is headed by Abhiyant Sir and Abhishek
+ * Sir together — both are top management (user, 13 Nov 2026), so their two
+ * cards sit side by side (`pair`) and the heads with no manager_id hang under
+ * the pair. Until the two have Management accounts, both are display-only
+ * cards. Top-level accounts that have no
  * employee code and nobody under them (logins not on HR's sheet) are parked
  * in a separate group instead of sitting beside the department heads.
  */
@@ -72,14 +74,12 @@ function buildTree(employees, { tenantName, topManagement, department }) {
     };
   }
 
-  const abhishek = {
-    id: 'top:abhishek', isSynthetic: true, icon: 'fa-user-tie', name: 'ABHISHEK SIR',
-    subtitle: `${linked.length} direct report${linked.length === 1 ? '' : 's'}`, children: linked,
-  };
-  const children = unlinked.length > 0 ? [abhishek, unlinkedGroup] : [abhishek];
+  const topCard = (id, name) => ({ id, isSynthetic: true, icon: 'fa-user-tie', name, subtitle: 'Top management' });
   return {
-    id: 'root', isSynthetic: true, icon: 'fa-user-tie', name: 'ABHIYANT SIR', subtitle: 'Top management',
-    children, headCount: linked.length,
+    id: 'root', isSynthetic: true, name: 'Top management',
+    pair: [topCard('top:abhiyant', 'ABHIYANT SIR'), topCard('top:abhishek', 'ABHISHEK SIR')],
+    children: unlinked.length > 0 ? [...linked, unlinkedGroup] : linked,
+    headCount: linked.length,
   };
 }
 
@@ -87,6 +87,7 @@ const CARD_W = 260;
 const CARD_H = 104;
 const CARD_H_DEPT = 122; // department view adds a "Reports to" line
 const H_GAP = 28;
+const PAIR_GAP = 56; // between the two top-management cards
 const V_GAP = 64;
 const GROUP_PAD = 14;
 const GROUP_TOP = 40;
@@ -140,7 +141,8 @@ function defaultCollapsed(tree, department) {
 
 function collectExpandableIds(node, acc = new Set()) {
   if (node.children && node.children.length > 0) {
-    acc.add(node.id);
+    // The top-management pair has no toggle, so it never collapses.
+    if (!node.pair) acc.add(node.id);
     node.children.forEach((c) => collectExpandableIds(c, acc));
   }
   return acc;
@@ -181,18 +183,20 @@ function computeLayout(tree, collapsedIds, groupByDept, cardH) {
   };
 
   const sizes = new Map();
+  const pairCx = new Map();
   const measure = (n) => {
     const kids = kidsOf(n);
+    const ownW = n.pair ? 2 * CARD_W + PAIR_GAP : CARD_W;
     if (kids.length === 0) {
-      sizes.set(n.id, { w: CARD_W, runs: [], childrenW: 0 });
-      return CARD_W;
+      sizes.set(n.id, { w: ownW, runs: [], childrenW: 0 });
+      return ownW;
     }
     const runs = runsOf(kids).map((run) => ({
       run,
       w: run.reduce((s, k) => s + measure(k), 0) + H_GAP * (run.length - 1) + 2 * pad,
     }));
     const childrenW = runs.reduce((s, r) => s + r.w, 0) + H_GAP * (runs.length - 1);
-    const w = Math.max(CARD_W, childrenW);
+    const w = Math.max(ownW, childrenW);
     sizes.set(n.id, { w, runs, childrenW });
     return w;
   };
@@ -200,7 +204,18 @@ function computeLayout(tree, collapsedIds, groupByDept, cardH) {
   const place = (n, left, top) => {
     const { w, runs, childrenW } = sizes.get(n.id);
     const cx = Math.round(left + w / 2);
-    nodes.push({ node: n, x: cx - CARD_W / 2, y: top });
+    // A pair: two cards side by side, joined by a line; the children hang
+    // from the middle of that line.
+    let stemTop = top + cardH;
+    if (n.pair) {
+      nodes.push({ node: n.pair[0], x: cx - PAIR_GAP / 2 - CARD_W, y: top });
+      nodes.push({ node: n.pair[1], x: cx + PAIR_GAP / 2, y: top });
+      stemTop = Math.round(top + cardH / 2);
+      lines.push({ id: `p:${n.id}`, x: cx - PAIR_GAP / 2, y: stemTop, w: PAIR_GAP, h: 1 });
+      pairCx.set(n.id, cx);
+    } else {
+      nodes.push({ node: n, x: cx - CARD_W / 2, y: top });
+    }
     let bottom = top + cardH;
     if (runs.length === 0) return bottom;
 
@@ -231,7 +246,7 @@ function computeLayout(tree, collapsedIds, groupByDept, cardH) {
       cursor += runW + H_GAP;
     });
 
-    lines.push({ id: `v:${n.id}`, x: cx, y: top + cardH, w: 1, h: busY - (top + cardH) });
+    lines.push({ id: `v:${n.id}`, x: cx, y: stemTop, w: 1, h: busY - stemTop });
     const minX = Math.min(...kidCenters.map((k) => k.cx));
     const maxX = Math.max(...kidCenters.map((k) => k.cx));
     if (maxX > minX) lines.push({ id: `h:${n.id}`, x: minX, y: busY, w: maxX - minX + 1, h: 1 });
@@ -241,7 +256,10 @@ function computeLayout(tree, collapsedIds, groupByDept, cardH) {
 
   const totalW = measure(tree);
   const totalH = place(tree, 0, 0);
-  return { nodes, lines, groups, width: totalW, height: totalH, byId: new Map(nodes.map((p) => [p.node.id, p])) };
+  const byId = new Map(nodes.map((p) => [p.node.id, p]));
+  // A pair has no card of its own: its place is the middle of its two cards.
+  pairCx.forEach((cx, id) => byId.set(id, { node: null, x: cx - CARD_W / 2, y: 0 }));
+  return { nodes, lines, groups, width: totalW, height: totalH, byId };
 }
 
 const clampZoom = (k) => Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, k));
@@ -634,7 +652,7 @@ export default function OrgTree({
           )}
           <span>
             <strong style={{ color: 'var(--text)' }}>{topLevelCount}</strong>{' '}
-            {departmentFilter ? 'at the top of this department' : topManagement ? 'reporting to Abhishek Sir' : 'at the top level'}
+            {departmentFilter ? 'at the top of this department' : topManagement && tree.pair ? 'reporting to top management' : 'at the top level'}
           </span>
           {departmentFilter && (
             <button className="btn btn-outline btn-sm" onClick={() => changeDepartment('')}>

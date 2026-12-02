@@ -15,7 +15,7 @@ const MONTH = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'O
 const ymLabel = (key) => `${MONTH[Number(key.slice(5, 7)) - 1]} ${key.slice(0, 4)}`;
 const ddmmyyyy = (d) => (d ? d.slice(0, 10).split('-').reverse().join('/') : '');
 const name = (p) => [p?.first_name, p?.middle_name, p?.last_name].filter(Boolean).join(' ');
-const code = (p) => String(p?.employee_id || '').toUpperCase();
+const code = (p) => String(p?.employee_id || p?.essl_employee_code || '').toUpperCase();
 const n = (v) => (v == null || v === '' || !Number(v) ? '' : Number(v));
 const pct = (v) => (v == null ? '' : Math.round(v * 100) / 100);
 const monthEnd = (key) => {

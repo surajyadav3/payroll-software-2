@@ -14,6 +14,7 @@ import { fetchMyLeaveBalances, listLeaveTypes, fetchMyLeaveLedger, previewEarned
 import { fetchMemberHalfDayWindows } from '@/services/l1Service';
 import { fmt, todayStr, dateStr, fullName, HIGH_SALARY_THRESHOLD, isRaniwalaTenant } from '@/lib/helpers';
 import { HALF_DAY_OPTIONS, halfDayLabel, requestHalfDayLabel, leaveDays, daysText, clock12 } from '@/lib/halfDayLeave';
+import { leaveTypeParts, UNPAID_LEAVE_LABEL } from '@/lib/paidDays';
 
 // Small pill for a Raniwala dual-approval row's manager/HR sub-status — kept
 // separate from the overall Status badge so both stages stay visible instead
@@ -38,13 +39,19 @@ const EMPTY_REQUEST = {
   reason: '',
 };
 
-const STATUS_FILTERS = ['Pending', 'Approved', 'Rejected', 'All'];
+// Cancelled = HR cancelled an approved leave and gave the balance back (20261113_1).
+const STATUS_FILTERS = ['Pending', 'Approved', 'Rejected', 'Cancelled', 'All'];
 
 const RANIWALA_LEAVE_TYPE = 'Earned Leave';
 // Loss of Pay, no balance — Manager, HOD and HR all approve it (the DB routes
 // it, 20261010_3_raniwala_unpaid_leave.sql).
 const UNPAID_LEAVE_TYPE = 'Unpaid Leave';
-const RANIWALA_LEAVE_TYPES = [RANIWALA_LEAVE_TYPE, UNPAID_LEAVE_TYPE];
+// Fully paid, no balance, a day limit per request (20261128_2).
+const MARRIAGE_LEAVE_TYPE = 'Own Marriage Leave';
+const MISFORTUNE_LEAVE_TYPE = 'Misfortune Leave';
+const RANIWALA_LEAVE_TYPES = [RANIWALA_LEAVE_TYPE, UNPAID_LEAVE_TYPE, MARRIAGE_LEAVE_TYPE, MISFORTUNE_LEAVE_TYPE];
+const isSpecialPaid = (t) => !!t && t.is_paid && t.is_unlimited;
+const maxDaysText = (n) => `up to ${n} day${n === 1 ? '' : 's'}`;
 
 /** 'YYYY-MM-DD' plus n days. */
 function addDays(date, n) {
@@ -53,7 +60,7 @@ function addDays(date, n) {
 }
 
 /**
- * Raniwala Earned Leave beyond the balance (20261011_2): the balance covers
+ * Raniwala Earned Leave beyond the balance (20261115_5): the balance covers
  * the first days, the last `unpaid` days are Loss of Pay.
  */
 function splitDates(start, end, unpaid) {
@@ -67,6 +74,26 @@ const fmtDays = (n) => {
   const v = Number(n || 0);
   return Number.isInteger(v) ? String(v) : v.toFixed(1).replace(/\.0$/, '');
 };
+
+/**
+ * Raniwala Earned Leave and the balance (20261201_1), from the
+ * raniwala_earned_leave_split preview `split`:
+ *   'none'    — the balance covers none of it: refused, apply Unpaid Leave;
+ *   'partial' — the first days come from the balance, the rest are unpaid
+ *               (Loss of Pay, 20261115_5);
+ *   'ok'      — all covered.
+ */
+function earnedLeaveCover(split) {
+  if (!split || !(Number(split.unpaid_days) > 0)) return 'ok';
+  return Number(split.paid_days) > 0 ? 'partial' : 'none';
+}
+
+function earnedLeaveNoneText(split, halfDay) {
+  const avail = Math.max(0, Number(split?.available) || 0);
+  const held = Number(split?.held) > 0 ? ' (after your leave awaiting approval)' : '';
+  return `No Earned Leave balance: ${fmtDays(avail)} day${avail === 1 ? '' : 's'} available${held}`
+    + `${halfDay && avail > 0 ? ' — a half day needs 0.5' : ''}. Apply for ${halfDay ? 'this half day' : 'these days'} as Unpaid Leave instead.`;
+}
 
 const TYPE_BADGES = ['badge-info', 'badge-purple', 'badge-teal', 'badge-warning', 'badge-pink', 'badge-secondary'];
 function typeBadgeClass(name) {
@@ -99,7 +126,6 @@ export function LeaveContent({ member = null, openKey = 0 } = {}) {
   const [freshCompOff, setFreshCompOff] = useState(null);
   // Raniwala Earned Leave preview: { paid_days, unpaid_days, available, ... }
   const [split, setSplit] = useState(null);
-  const [splitAck, setSplitAck] = useState(false);
   // The employee's shift split in two, for the half-day choice.
   const [halfWindows, setHalfWindows] = useState(null);
   const lastLoadedAt = useRef(0);
@@ -115,6 +141,17 @@ export function LeaveContent({ member = null, openKey = 0 } = {}) {
   const inProbation = !raniwala && !!probation?.inProbation;
   const compOffEligible = raniwala || (profile?.ctc || 0) >= HIGH_SALARY_THRESHOLD;
   const compOffHave = freshCompOff ?? Number(profile?.comp_off_balance || 0);
+  // Raniwala: no Earned Leave balance left -> only Unpaid Leave (20261201_1).
+  // (A missing row = balances not loaded yet, not "empty".)
+  const earnedLeaveRow = leaveBalances.find((b) => b.leave_type?.name === RANIWALA_LEAVE_TYPE);
+  const earnedLeaveEmpty = raniwala && !!earnedLeaveRow && !(Number(earnedLeaveRow.balance) > 0);
+  const hasUnpaidType = leaveTypes.some((t) => t.name === UNPAID_LEAVE_TYPE);
+
+  useEffect(() => {
+    if (showModal && earnedLeaveEmpty && hasUnpaidType && form.leave_type === RANIWALA_LEAVE_TYPE) {
+      setForm((f) => ({ ...f, leave_type: UNPAID_LEAVE_TYPE }));
+    }
+  }, [showModal, earnedLeaveEmpty, hasUnpaidType, form.leave_type]);
 
   useEffect(() => {
     fetchRequests();
@@ -145,12 +182,12 @@ export function LeaveContent({ member = null, openKey = 0 } = {}) {
   // same split when the request is submitted.
   useEffect(() => {
     setSplit(null);
-    setSplitAck(false);
     const start = form.start_date;
-    const end = form.end_date;
-    if (!showModal || !raniwala || form.leave_type !== RANIWALA_LEAVE_TYPE || form.half_day || !profile || !start || !end || end < start) return undefined;
+    // A half day is one date, covered by 0.5 or unpaid as a whole.
+    const end = form.half_day ? start : form.end_date;
+    if (!showModal || !raniwala || form.leave_type !== RANIWALA_LEAVE_TYPE || !profile || !start || !end || end < start) return undefined;
     let live = true;
-    previewEarnedLeaveSplit(profile.id, start, end).then(({ data }) => { if (live) setSplit(data || null); });
+    previewEarnedLeaveSplit(profile.id, start, end, form.half_day || null).then(({ data }) => { if (live) setSplit(data || null); });
     return () => { live = false; };
   }, [showModal, raniwala, profile, form.leave_type, form.half_day, form.start_date, form.end_date]);
 
@@ -170,9 +207,8 @@ export function LeaveContent({ member = null, openKey = 0 } = {}) {
   const loadLeaveTypes = async () => {
     if (!tenant) return;
     const { data } = await listLeaveTypes(tenant.id);
-    // Raniwala: employees request Earned Leave or Unpaid Leave (or Comp Off,
-    // added separately below) — marriage/bereavement are mentioned in the
-    // reason and HR grants the extra days from Leave Balances.
+    // Raniwala: employees request Earned Leave, Unpaid Leave, Own Marriage
+    // Leave or Misfortune Leave (or Comp Off, added separately below).
     const active = data.filter((t) => t.is_active && (!raniwala || RANIWALA_LEAVE_TYPES.includes(t.name)));
     setLeaveTypes(active);
     setForm((f) => (f.leave_type ? f : { ...f, leave_type: active[0]?.name || '' }));
@@ -252,11 +288,22 @@ export function LeaveContent({ member = null, openKey = 0 } = {}) {
         }
       }
 
-      const unpaidAhead = raniwala && form.leave_type === RANIWALA_LEAVE_TYPE ? split?.unpaid_days || 0 : 0;
-      if (unpaidAhead > 0 && !splitAck) {
+      const chosen = leaveTypes.find((t) => t.name === form.leave_type);
+      const maxDays = isSpecialPaid(chosen) ? Number(chosen.max_continuous_days || 0) : 0;
+      if (maxDays && !form.half_day && diffDays(form.start_date, form.end_date) > maxDays) {
         setSaving(false);
-        return showToast(`Tick the box to confirm you know ${unpaidAhead} day${unpaidAhead === 1 ? '' : 's'} will be unpaid`, 'error');
+        return showToast(`${form.leave_type} is for ${maxDaysText(maxDays)}.`, 'error');
       }
+
+      // Raniwala (1 Dec 2026): no Earned Leave without balance — the DB
+      // refuses it too (20261201_1). Some balance: the extra days are split
+      // off as unpaid by the DB (20261115_5).
+      const isEl = raniwala && form.leave_type === RANIWALA_LEAVE_TYPE;
+      if (isEl && earnedLeaveCover(split) === 'none') {
+        setSaving(false);
+        return showToast(earnedLeaveNoneText(split, !!form.half_day), 'error');
+      }
+      const unpaidAhead = isEl ? Number(split?.unpaid_days) || 0 : 0;
 
       const payload = {
         ...form,
@@ -306,7 +353,8 @@ export function LeaveContent({ member = null, openKey = 0 } = {}) {
   const rejectedCount = requests.filter(r => r.status === 'Rejected').length;
   const earnedBalance = fmtDays(leaveBalances.find((b) => b.leave_type?.name === RANIWALA_LEAVE_TYPE)?.balance);
   const compOffBalance = fmtDays(compOffHave);
-  const countByFilter = { Pending: pendingCount, Approved: approvedCount, Rejected: rejectedCount, All: requests.length };
+  const cancelledCount = requests.filter(r => r.status === 'Cancelled').length;
+  const countByFilter = { Pending: pendingCount, Approved: approvedCount, Rejected: rejectedCount, Cancelled: cancelledCount, All: requests.length };
   const usedThisYear = requests
     .filter(r => r.status === 'Approved' && new Date(r.start_date).getFullYear() === new Date().getFullYear())
     .reduce((sum, r) => sum + leaveDays(r), 0);
@@ -491,7 +539,11 @@ export function LeaveContent({ member = null, openKey = 0 } = {}) {
 
                 return (
                   <tr key={req.id}>
-                    <td><span className={`badge ${typeBadgeClass(req.leave_type)}`}>{req.leave_type}</span></td>
+                    <td>
+                      {leaveTypeParts(req).map((t) => (
+                        <div key={t}><span className={`badge ${t === UNPAID_LEAVE_LABEL ? 'badge-danger' : typeBadgeClass(t)}`}>{t}</span></div>
+                      ))}
+                    </td>
                     <td style={{ fontSize: 12.5 }}>
                       {half ? fmt.date(req.start_date) : <>{fmt.date(req.start_date)} – {fmt.date(req.end_date)}</>}
                       {half && <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>{half}</div>}
@@ -510,10 +562,17 @@ export function LeaveContent({ member = null, openKey = 0 } = {}) {
                     <td>
                       <span className={`badge ${
                         req.status === 'Approved' ? 'badge-success' :
-                        req.status === 'Rejected' ? 'badge-danger' : 'badge-warning'
+                        req.status === 'Rejected' ? 'badge-danger' :
+                        req.status === 'Cancelled' ? 'badge-secondary' : 'badge-warning'
                       }`}>
                         {req.status}
                       </span>
+                      {req.hr_changed_at && (
+                        <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 4, maxWidth: 240 }}>
+                          {req.status === 'Cancelled' ? 'Cancelled' : 'Changed'} by HR on {fmt.date(req.hr_changed_at)}
+                          {req.hr_change_note && <> · {req.hr_change_note}</>}
+                        </div>
+                      )}
                       {raniwala && req.manager_status != null && (
                         <div style={{ marginTop: 4 }}>
                           {stagePill('Manager', req.manager_status)}
@@ -539,7 +598,11 @@ export function LeaveContent({ member = null, openKey = 0 } = {}) {
         footer={
           <div className="flex gap-2" style={{ justifyContent: 'flex-end', width: '100%' }}>
             <button className="btn btn-outline" onClick={() => setShowModal(false)}>Cancel</button>
-            <button className="btn btn-primary" onClick={handleRequest} disabled={saving}>
+            <button
+              className="btn btn-primary"
+              onClick={handleRequest}
+              disabled={saving || (raniwala && form.leave_type === RANIWALA_LEAVE_TYPE && earnedLeaveCover(split) === 'none')}
+            >
               {saving ? 'Submitting...' : 'Submit Request'}
             </button>
           </div>
@@ -554,7 +617,13 @@ export function LeaveContent({ member = null, openKey = 0 } = {}) {
               <>
                 {leaveTypes.map((lt) => {
                   const bal = leaveBalances.find((b) => b.leave_type_id === lt.id);
-                  const suffix = lt.is_unlimited
+                  // Raniwala: no Earned Leave without balance (20261201_1).
+                  if (raniwala && lt.name === RANIWALA_LEAVE_TYPE && earnedLeaveEmpty) {
+                    return <option key={lt.id} value={lt.name} disabled>{lt.name} — {fmtDays(bal?.balance)} available, apply Unpaid Leave</option>;
+                  }
+                  const suffix = isSpecialPaid(lt) && raniwala
+                    ? ` — fully paid${lt.max_continuous_days ? `, ${maxDaysText(Number(lt.max_continuous_days))}` : ''}`
+                    : lt.is_unlimited
                     ? (raniwala ? ' — no balance needed' : ' — Unlimited')
                     : ` — ${fmtDays(bal?.balance)} available`;
                   return <option key={lt.id} value={lt.name}>{lt.name}{suffix}</option>;
@@ -570,6 +639,13 @@ export function LeaveContent({ member = null, openKey = 0 } = {}) {
               <i className="fas fa-info-circle" style={{ marginRight: 4 }} />
               Unpaid leave is Loss of Pay — these days are not paid and {member ? `${member.first_name}'s` : 'your'} Earned Leave balance is not touched.
               It needs approval from {member ? 'their' : 'your'} Manager, HOD and HR.
+            </div>
+          )}
+          {raniwala && isSpecialPaid(formType) && (
+            <div className="form-hint" style={{ color: 'var(--success)' }}>
+              <i className="fas fa-circle-check" style={{ marginRight: 4 }} />
+              {form.leave_type} is fully paid and {member ? `${member.first_name}'s` : 'your'} Earned Leave balance is not used
+              {formType.max_continuous_days ? ` — ${maxDaysText(Number(formType.max_continuous_days))}` : ''}.
             </div>
           )}
           {form.leave_type === 'Comp Off' && (
@@ -624,10 +700,11 @@ export function LeaveContent({ member = null, openKey = 0 } = {}) {
             </div>
           </div>
         )}
-        {split && formDays > 0 && !form.half_day && !inProbation && (() => {
-          const { paidTo, unpaidFrom } = splitDates(form.start_date, form.end_date, split.unpaid_days);
-          const short = split.unpaid_days > 0;
+        {split && formDays > 0 && !inProbation && (() => {
+          const cover = earnedLeaveCover(split);
+          const short = cover !== 'ok';
           const s = (n) => (n === 1 ? '' : 's');
+          const { paidTo, unpaidFrom } = splitDates(form.start_date, form.half_day ? form.start_date : form.end_date, split.unpaid_days);
           return (
             <div style={{
               marginBottom: 16, padding: '10px 14px', borderRadius: 8, fontSize: 12.5,
@@ -639,29 +716,36 @@ export function LeaveContent({ member = null, openKey = 0 } = {}) {
                 {Number(split.held) > 0 && <span style={{ color: 'var(--text-muted)' }}>(after {fmtDays(split.held)} day{s(Number(split.held))} awaiting approval)</span>}
                 <span>This request: <strong>{split.requested}</strong> day{s(split.requested)}</span>
               </div>
-              {short ? (
+              {cover === 'none' ? (
+                <div style={{ marginTop: 8, color: 'var(--danger)', fontWeight: 600 }}>
+                  <i className="fas fa-exclamation-triangle" style={{ marginRight: 6 }} />
+                  {earnedLeaveNoneText(split, !!form.half_day)}
+                  {hasUnpaidType && (
+                    <div style={{ marginTop: 8 }}>
+                      <button type="button" className="btn btn-sm btn-outline" onClick={() => setForm((f) => ({ ...f, leave_type: UNPAID_LEAVE_TYPE }))}>
+                        Switch to Unpaid Leave
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ) : short ? (
                 <>
                   <div style={{ marginTop: 8, color: 'var(--danger)', fontWeight: 600 }}>
                     <i className="fas fa-exclamation-triangle" style={{ marginRight: 6 }} />
-                    {split.paid_days > 0
-                      ? <>Only {split.paid_days} day{s(split.paid_days)} ({rangeText(form.start_date, paidTo)}) will be paid from your Earned Leave. The other {split.unpaid_days} day{s(split.unpaid_days)} ({rangeText(unpaidFrom, form.end_date)}) will be <u>Unpaid Leave</u> — Loss of Pay, cut from your salary.</>
-                      : <>You have no Earned Leave balance for these dates, so all {split.unpaid_days} day{s(split.unpaid_days)} will be <u>Unpaid Leave</u> — Loss of Pay, cut from your salary.</>}
+                    Only {fmtDays(split.paid_days)} day{s(Number(split.paid_days))} ({rangeText(form.start_date, paidTo)}) will be paid from {member ? `${member.first_name}'s` : 'your'} Earned Leave.
+                    {' '}The other {split.unpaid_days} day{s(split.unpaid_days)} ({rangeText(unpaidFrom, form.end_date)}) will automatically be <u>Unpaid Leave</u> — Loss of Pay, not counted in paid days.
                   </div>
-                  <div style={{ marginTop: 4, color: 'var(--text-secondary)' }}>Because some days are unpaid, your HOD and HR also approve this request.</div>
-                  <label style={{ display: 'flex', gap: 8, alignItems: 'flex-start', marginTop: 8, cursor: 'pointer', fontWeight: 600 }}>
-                    <input type="checkbox" checked={splitAck} onChange={(e) => setSplitAck(e.target.checked)} style={{ marginTop: 2 }} />
-                    I understand {split.unpaid_days} day{s(split.unpaid_days)} of this leave will be unpaid.
-                  </label>
+                  <div style={{ marginTop: 4, color: 'var(--text-secondary)' }}>Because some days are unpaid, the HOD and HR also approve this request.</div>
                 </>
               ) : (
                 <div style={{ marginTop: 6, color: 'var(--success)' }}>
-                  All {split.requested} day{s(split.requested)} are paid from your Earned Leave.
+                  {form.half_day ? 'This half day is paid from your Earned Leave.' : <>All {split.requested} day{s(split.requested)} are paid from your Earned Leave.</>}
                 </div>
               )}
             </div>
           );
         })()}
-        {formBalance != null && formDays > 0 && !inProbation && !(raniwala && form.leave_type === RANIWALA_LEAVE_TYPE && !form.half_day) && (
+        {formBalance != null && formDays > 0 && !inProbation && !(raniwala && form.leave_type === RANIWALA_LEAVE_TYPE) && (
           <div style={{
             display: 'flex', gap: 16, flexWrap: 'wrap', marginBottom: 16, padding: '10px 14px', borderRadius: 8,
             border: `1px solid ${formBalanceAfter < 0 ? 'var(--danger)' : 'var(--border-light)'}`,
@@ -689,7 +773,7 @@ export function LeaveContent({ member = null, openKey = 0 } = {}) {
           {raniwala && form.leave_type === RANIWALA_LEAVE_TYPE && (
             <div className="form-hint">
               <i className="fas fa-info-circle" style={{ marginRight: 4 }} />
-              Marriage or bereavement? Mention it here — your manager and HR will grant the extra days.
+              Own marriage or a death in the family? Pick {MARRIAGE_LEAVE_TYPE} or {MISFORTUNE_LEAVE_TYPE} above — fully paid, no Earned Leave used.
             </div>
           )}
         </div>
